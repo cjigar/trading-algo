@@ -167,3 +167,35 @@ Delete whatever the SDK now owns: the hand-rolled reconnect loop in `FeedHandler
 2. **Capture mode against the live account during market hours** (`run_capture` wires a PaperBroker and cannot order): confirm ticks -> candles -> `option_chain_snapshots` rows, and that `mtm_pending_count` reaches 0.
 3. Grep the container logs for the account's mobile number and UCC. Finding either means Task 2 regressed and the branch does not ship.
 4. Only then paper mode for a full session, then live.
+
+---
+
+### Task 9: Close the duplicate-entry window after an ambiguous order failure
+
+**Added 2026-11-18 after Task 3's review.** MUST land before the feed is armed.
+
+**Files:** Modify `src/algo_trading/core/orchestrator.py`, `src/algo_trading/risk/risk_manager.py`; Test `tests/test_oi_orchestrator.py`, `tests/test_risk.py`
+
+**The defect (confirmed, pre-existing):** `orchestrator.py:617-622` catches a submit failure and
+`return`s *before* `self._risk.register_entry()` — deliberately, "do not count a failed submit as
+an entry". But `KotakClient` now refuses to retry an ambiguous write because the order may already
+have reached the broker. So after a timeout: `_entries_today` is unmoved, `open_position_count()`
+is still 0 (no fill event yet), `OISellingStrategy.evaluate` is stateless and re-emits the
+identical signal on the next `chain_eval_seconds` tick (30s), and `RiskManager.check_entry` —
+which gates only on `open_position_count()` and `_entries_today` — allows it. Result: a SECOND
+live short for the same leg. `max_positions=1` only blocks after the first fill arrives.
+`_handle_signal` (the VWAP path, `:654`) calls `submit` with no try/except at all and leaks the
+same hazard through the loop's broad `except`.
+
+**Interfaces:** Produces a way to distinguish "submit definitely failed" from "submit outcome
+unknown". An unknown outcome must block further entries for that instrument until a
+`refresh_broker_account` reconcile against `order_report` proves whether the order exists.
+
+- [ ] **Step 1:** Write the failing test — an ambiguous (non-terminal) submit failure followed by
+      a re-emitted identical signal must NOT produce a second `place_order`, until a reconcile
+      shows no such order at the broker.
+- [ ] **Step 2:** Run it. Expected: FAIL (a second order is placed).
+- [ ] **Step 3:** Implement. A terminal `OrderRejected` may still leave entries open (nothing was
+      executed); only an ambiguous failure arms the block. Cover the VWAP path too.
+- [ ] **Step 4:** Run it. Expected: PASS.
+- [ ] **Step 5:** Commit.
