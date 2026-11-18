@@ -21,25 +21,9 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 
-from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
-
-from algo_trading.broker.base import AuthError, BrokerError, OrderRejected
-from algo_trading.broker.ratelimit import RateLimiter
-from algo_trading.config.settings import Settings
-from algo_trading.domain.models import OrderRequest
-from algo_trading.observability.logging import get_logger
-
-log = get_logger("broker.kotak")
-
-# FALLBACK ONLY. v3 raises typed exceptions (see _classify_typed); these substring checks remain
-# for anything that still surfaces as a bare Exception or inside a response body's errMsg.
-_RETRYABLE_FRAGMENTS = ("timeout", "temporarily", "try again", "rate", "busy", "network")
-_AUTH_FRAGMENTS = ("token", "unauthor", "session", "login", "expired")
-
-
-# neo_api_client.TimeoutError shadows the builtin: it is imported under an alias and the builtin
-# is never caught by bare name in this module.
-from neo_api_client import (  # noqa: E402
+# neo_api_client.TimeoutError shadows the builtin: aliased here, and the builtin is never
+# caught by bare name in this module.
+from neo_api_client import (
     AuthenticationError as _SdkAuthenticationError,
 )
 from neo_api_client import (
@@ -69,6 +53,22 @@ from neo_api_client import (
 from neo_api_client import (
     WebSocketError as _SdkWebSocketError,
 )
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
+
+from algo_trading.broker.base import AuthError, BrokerError, OrderRejected
+from algo_trading.broker.ratelimit import RateLimiter
+from algo_trading.config.settings import Settings
+from algo_trading.domain.models import OrderRequest
+from algo_trading.observability.logging import get_logger
+
+log = get_logger("broker.kotak")
+
+# FALLBACK ONLY. v3 raises typed exceptions (see _classify_typed); these substring checks remain
+# for anything that still surfaces as a bare Exception or inside a response body's errMsg.
+_RETRYABLE_FRAGMENTS = ("timeout", "temporarily", "try again", "rate", "busy", "network")
+_AUTH_FRAGMENTS = ("token", "unauthor", "session", "login", "expired")
+
+
 
 _SDK_AUTH = (_SdkAuthenticationError, _SdkAuthorizationError)
 _SDK_TRANSIENT = (
