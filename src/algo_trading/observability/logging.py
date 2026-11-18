@@ -6,6 +6,7 @@ like a known secret so credentials cannot leak into logs even if passed accident
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import logging.handlers
@@ -98,9 +99,10 @@ def configure_logging(log_dir: str | Path = "logs", level: int = logging.INFO) -
         processors=[
             structlog.contextvars.merge_contextvars,
             structlog.stdlib.add_log_level,
+            _sdk_scrub_processor,  # first: no later consumer (redaction, alerts) sees SDK bodies
             _utc_timestamper,
             _redact_processor,
-            _alert_processor,  # after redaction: alerts never carry a secret
+            _alert_processor,  # after SDK scrub + redaction
             structlog.processors.StackInfoRenderer(),
             structlog.processors.format_exc_info,
             structlog.processors.JSONRenderer(),
@@ -119,26 +121,29 @@ def configure_logging(log_dir: str | Path = "logs", level: int = logging.INFO) -
 # masked). In Docker those records land in container logs, so we strip them before any handler
 # sees them. status_code / url / reason / request_id / response_body are kept for diagnosis.
 _SDK_LOGGER_NAME = "neo_api_client"
+# Request-side payload keys dropped wholesale -- ONLY at the top level of the event (the request
+# position). Nested keys of the same name (e.g. Kotak's ``response_body={"data": ...}`` success
+# envelope) are kept and merely scrubbed by key name.
 _SDK_DROP_KEYS = frozenset({"body", "query_params", "headers", "request_body", "data", "params"})
 _SDK_SENSITIVE_KEY_RE = re.compile(
     r"(mobile|ucc|mpin|totp|otp|password|secret|access_token|consumer_key|authorization|"
-    r"auth|sid|trade_token|view_token|edit_token|bearer_token)",
+    r"auth|sid|trade_token|view_token|edit_token|bearer_token|^token$)",
     re.IGNORECASE,
 )
 # Fallback for free-form text: "key": "value" / key='value' / key=value
 _SDK_TEXT_SECRET_RE = re.compile(
     r"""(?P<k>["']?(?:mobileNumber|ucc|mpin|totp|password|access_token|consumer_key|"""
-    r"""authorization|auth|sid)["']?\s*[:=]\s*)(?P<v>"[^"]*"|'[^']*'|[^\s,}]+)""",
+    r"""authorization|auth|sid|token)["']?\s*[:=]\s*)(?P<v>"[^"]*"|'[^']*'|[^\s,}]+)""",
     re.IGNORECASE,
 )
 
 
-def _scrub_sdk_value(value: Any) -> Any:
+def _scrub_sdk_value(value: Any, *, top: bool = False) -> Any:
     if isinstance(value, dict):
         return {
             k: (_REDACTED if _SDK_SENSITIVE_KEY_RE.search(str(k)) else _scrub_sdk_value(v))
             for k, v in value.items()
-            if str(k).lower() not in _SDK_DROP_KEYS
+            if not (top and str(k).lower() in _SDK_DROP_KEYS)
         }
     if isinstance(value, list | tuple):
         return [_scrub_sdk_value(v) for v in value]
@@ -153,8 +158,19 @@ def _scrub_sdk_text(text: str) -> str:
         except ValueError:
             parsed = None
         if isinstance(parsed, dict):
-            return json.dumps(_scrub_sdk_value(parsed), default=str)
+            return json.dumps(_scrub_sdk_value(parsed, top=True), default=str)
     return _SDK_TEXT_SECRET_RE.sub(lambda m: f"{m.group('k')}{_REDACTED}", text)
+
+
+def _sdk_scrub_processor(
+    logger: Any, _method: str, event_dict: MutableMapping[str, Any]
+) -> MutableMapping[str, Any]:
+    """structlog processor: scrub events emitted by ``neo_api_client.*`` loggers. Placed ahead of
+    every other processor (redaction, alerting) so no consumer ever sees a request body."""
+    name = getattr(logger, "name", "") or ""
+    if name == _SDK_LOGGER_NAME or name.startswith(_SDK_LOGGER_NAME + "."):
+        return _scrub_sdk_value(dict(event_dict), top=True)
+    return event_dict
 
 
 class SdkScrubFilter(logging.Filter):
@@ -166,7 +182,7 @@ class SdkScrubFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             if isinstance(record.msg, dict):
-                record.msg = _scrub_sdk_value(record.msg)
+                record.msg = _scrub_sdk_value(record.msg, top=True)
             else:
                 record.msg = _scrub_sdk_text(record.getMessage())
                 record.args = ()
@@ -179,20 +195,9 @@ class SdkScrubFilter(logging.Filter):
 _sdk_filter = SdkScrubFilter()
 
 
-def configure_sdk_logging() -> None:
-    """Install the scrub filter on every ``neo_api_client*`` logger and on the handlers of the
-    SDK's namespace logger. Idempotent; called from :func:`configure_logging`.
-
-    Importing the SDK logger module first guarantees the SDK's own loggers and handlers exist, so
-    a later lazy import cannot slip past the filter."""
-    try:
-        import neo_api_client.logger  # noqa: F401
-        import neo_api_client.rest  # noqa: F401
-    except ImportError:  # SDK absent: nothing of ours to scrub
-        pass
-
+def _install_sdk_filter() -> None:
     sdk_root = logging.getLogger(_SDK_LOGGER_NAME)
-    targets: list[logging.Filterer] = [sdk_root, logging.getLogger(f"{_SDK_LOGGER_NAME}.rest")]
+    targets: list[logging.Filterer] = [sdk_root]
     targets.extend(
         lg
         for name, lg in list(logging.root.manager.loggerDict.items())
@@ -204,5 +209,36 @@ def configure_sdk_logging() -> None:
             target.addFilter(_sdk_filter)
 
 
+def configure_sdk_logging() -> None:
+    """Install the scrub filter on every ``neo_api_client*`` logger and on the SDK's handlers.
+
+    Idempotent and re-entrant: the SDK's ``setup_logging()`` replaces its handlers with fresh,
+    unfiltered ones, so it is wrapped to re-install the filter after every call. Runs at import of
+    this module (so no entry point can opt out) and again from :func:`configure_logging`."""
+    try:
+        import neo_api_client  # noqa: F401 - loads every SDK module so all its loggers exist
+        import neo_api_client.logger as sdk_log
+    except ImportError:  # SDK absent: nothing of ours to scrub
+        return
+
+    original = sdk_log.setup_logging
+    if not getattr(original, "_algo_scrubbed", False):
+
+        @functools.wraps(original)
+        def _setup_logging(*args: Any, **kwargs: Any) -> Any:
+            result = original(*args, **kwargs)
+            _install_sdk_filter()
+            return result
+
+        _setup_logging._algo_scrubbed = True  # type: ignore[attr-defined]
+        sdk_log.setup_logging = _setup_logging
+    _install_sdk_filter()
+
+
 def get_logger(name: str | None = None) -> structlog.stdlib.BoundLogger:
     return structlog.get_logger(name)
+
+
+# Installed at import so every entry point that logs in via the SDK is covered, whether or not it
+# ever calls configure_logging().
+configure_sdk_logging()

@@ -99,3 +99,102 @@ def test_configure_sdk_logging_is_idempotent() -> None:
     configure_sdk_logging()
     rest = logging.getLogger("neo_api_client.rest")
     assert len(rest.filters) == 1
+
+
+def _sdk_log(name: str, **fields) -> list[str]:
+    cap = _Capture()
+    root = logging.getLogger("neo_api_client")
+    root.addHandler(cap)
+    try:
+        sdk_logger_mod.get_logger(name).error("api_error_response", **fields)
+    finally:
+        root.removeHandler(cap)
+    return cap.texts
+
+
+def test_filter_survives_sdk_setup_logging_replacing_handlers(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_sdk_logging()
+    sdk_logger_mod.setup_logging(file_enabled=False)  # replaces the SDK's handlers
+    sdk_logger_mod.get_logger("neo_api_client.neo_api").error(
+        "call", params={"mobile_number": "+919876543210", "ucc": "ZXYTU"}
+    )
+    out = capsys.readouterr().out
+    assert "call" in out
+    assert "+919876543210" not in out and "ZXYTU" not in out
+
+
+def test_success_envelope_data_is_kept_but_session_token_is_redacted() -> None:
+    ok = _sdk_log(
+        "neo_api_client.rest",
+        body={"mpin": "s3cr3t-mpin"},
+        response_body={"data": {"orderId": "123", "exchange_token": "11536"}},
+    )
+    blob = " ".join(ok)
+    assert "orderId" in blob and "123" in blob and "11536" in blob
+    assert "s3cr3t-mpin" not in blob
+
+    sess = _sdk_log(
+        "neo_api_client.rest",
+        body={"mpin": "s3cr3t-mpin"},
+        response_body={"data": {"token": "eyJhbGcSESSION", "sid": "sid-999", "kType": "View"}},
+    )
+    blob = " ".join(sess)
+    assert "eyJhbGcSESSION" not in blob and "sid-999" not in blob
+    assert "kType" in blob
+
+
+def test_alert_processor_never_receives_sdk_request_body(tmp_path, monkeypatch) -> None:
+    from algo_trading.observability import alerts
+
+    seen: list[dict] = []
+    monkeypatch.setattr(alerts, "alert_event", lambda ev: seen.append(ev))
+    configure_logging(tmp_path)
+    # structlog pipeline now ours; emit through a stdlib-backed logger named like the SDK's
+    structlog.get_logger("neo_api_client.rest").error(
+        "api_error_response", status_code=400, body=BODY, query_params={"ucc": "ZXYTU"}
+    )
+    assert seen, "alert processor should still see the event"
+    assert "body" not in seen[0] and "query_params" not in seen[0]
+    assert seen[0]["status_code"] == 400
+    for secret in SECRETS:
+        assert secret not in repr(seen)
+
+
+def test_leak_closed_in_process_that_never_calls_configure_logging(tmp_path) -> None:
+    """validate_live / probe_oi log in via SessionManager and never call configure_logging()."""
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    code = textwrap.dedent(
+        """
+        import algo_trading.broker.auth  # what those tools import; no configure_logging()
+        from neo_api_client.logger import get_logger
+        get_logger("neo_api_client.rest").error(
+            "api_error_response", request_id="req-1", status_code=400,
+            url="https://mis.kotaksecurities.com/login/1.0/tradeApiLogin",
+            body={"mobileNumber": "+919876543210", "ucc": "ZXYTU",
+                  "mpin": "s3cr3t-mpin", "totp": "246810"},
+        )
+        """
+    )
+    log_file = tmp_path / "neo.log"
+    env = {
+        **os.environ,
+        "NEO_LOG_FILE_PATH": str(log_file),
+        "NEO_LOG_FILE_LEVEL": "ERROR",
+        "NEO_LOG_LEVEL": "ERROR",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "req-1" in proc.stdout  # record still emitted
+    written = log_file.read_text()
+    assert "req-1" in written
+    for blob in (proc.stdout, proc.stderr, written):
+        for secret in ("+919876543210", "ZXYTU", "s3cr3t-mpin", "s3***3t", "246810", "24***10"):
+            assert secret not in blob
