@@ -45,7 +45,7 @@ WEB_AUTH_SECRET=<openssl rand -hex 32>
 # --- live trading (only when you intend real orders) ---
 ALGO_MODE=live
 ALGO_CONFIRM_LIVE=YES
-INSTALL_BROKER=1                     # bake the Kotak SDK into the algo image
+INSTALL_BROKER=1                     # retained for compatibility; the SDK is always installed
 ```
 
 ### IP only (no domain) — generate a self-signed cert

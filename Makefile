@@ -4,9 +4,8 @@
 install:
 	python3 -m pip install -e ".[dev]"
 
-# The Kotak SDK (kotakneoapi 3.x, import name neo_api_client) comes from PyPI.
-install-broker:
-	python3 -m pip install -e ".[dev]" "kotakneoapi>=3.0.13,<4"
+# kotakneoapi 3.x (import name neo_api_client) is a hard dependency, installed by `install`.
+install-broker: install  # alias: kotakneoapi is now a regular dependency
 
 lint:
 	ruff check src tests

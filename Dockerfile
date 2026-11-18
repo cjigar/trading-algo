@@ -17,15 +17,11 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
 
-# INSTALL_BROKER=1 additionally installs the Kotak Neo SDK (kotakneoapi 3.x, from PyPI).
-# Default 0 so the image builds without the SDK (paper mode works without it).
+# The Kotak Neo SDK (kotakneoapi 3.x) is a regular dependency in pyproject.toml, so every build
+# installs it. INSTALL_BROKER is retained for compatibility with existing build commands and
+# docker-compose.yml; it no longer gates anything.
 ARG INSTALL_BROKER=0
-RUN pip install --upgrade pip && \
-    if [ "$INSTALL_BROKER" = "1" ]; then \
-        pip install ".[postgres]" "kotakneoapi>=3.0.13,<4"; \
-    else \
-        pip install ".[postgres]"; \
-    fi
+RUN pip install --upgrade pip && pip install ".[postgres]"
 
 # Runtime data/log/scrip directories (also mountable as volumes).
 RUN mkdir -p /app/data /app/logs /app/scrip_cache

@@ -41,13 +41,12 @@ The web UI lives in the Turborepo (`apps/api` FastAPI + `apps/web` Next.js) — 
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
-make install            # core + dev deps (paper mode + tests, no broker SDK)
-make install-broker     # additionally installs the Kotak Neo SDK from its pinned tag
+make install            # core + dev deps, including the Kotak Neo SDK (kotakneoapi 3.x)
 cp .env.example .env    # fill in credentials + parameters
 make db-up              # TimescaleDB on 127.0.0.1:55432 — required for running AND for tests
 ```
 
-The Kotak Neo SDK is **not on PyPI**; `make install-broker` pulls it from the pinned GitHub tag. Paper mode and the full test suite run without it.
+The Kotak Neo SDK (`kotakneoapi` 3.x, import name `neo_api_client`) is a regular PyPI dependency and is always installed; the test suite imports it. `make install-broker` is kept as an alias of `make install`.
 
 The test suite talks to a real TimescaleDB: it creates a throwaway `algo_test_<pid>` database on the server from `ALGO_TEST_DATABASE_URL` (default `postgresql+psycopg://algo:algo@localhost:55432/algo`) and drops it afterwards. Without a reachable server the suite fails with a pointer to `make db-up` — it never falls back to another backend.
 
@@ -73,7 +72,7 @@ make docker-down           # stop
 
 - **PostgreSQL is required** — `ALGO_DATABASE_URL` must be set to a `postgresql+psycopg://…` URL and there is no file/SQLite fallback. Compose sets it to the `db` service automatically; for local runs start the same container with `make db-up` (published on `127.0.0.1:55432`) and use the URL in `.env.example`.
 - The `db` service runs **TimescaleDB** (`timescale/timescaledb:latest-pg16` — *not* the `-ha` variant, which relocates `PGDATA` and would ignore the existing `pgdata` volume). At startup the app creates the extension, converts `option_chain_snapshots` and `pnl_snapshots` to hypertables, and applies the compression, retention, and continuous-aggregate policies — all idempotent, so restarts are no-ops. Tuning lives in `ALGO_CHAIN_*` settings.
-- To bake the Kotak SDK into the image (for live mode), build with `INSTALL_BROKER=1` (env var or `--build-arg`).
+- The Kotak SDK is always installed in the image; the `INSTALL_BROKER` build arg is retained for compatibility and no longer gates anything.
 - Postgres data persists in the `pgdata` volume; `make docker-down` keeps it (`docker compose down -v` wipes it).
 
 **Upgrading an existing (stock PostgreSQL) deployment to TimescaleDB** — do this **outside market hours**:
@@ -113,7 +112,7 @@ To get real ticks flowing (candles → signals → fills):
    (from Kotak's index scrip list).
 2. Build the image with the SDK and run in live mode:
    ```bash
-   INSTALL_BROKER=1 docker compose build
+   docker compose build
    # .env: ALGO_MODE=live + ALGO_CONFIRM_LIVE=YES to arm the feed + real orders
    make docker-up
    ```
