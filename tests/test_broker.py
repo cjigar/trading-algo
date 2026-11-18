@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
+from neo_api_client import SFeedIndex, SFeedMarketStatus, SFeedScrip, SFeedScripLite
 
 from algo_trading.broker.base import AuthError, OrderRejected
 from algo_trading.broker.kotak_client import KotakClient
@@ -52,19 +53,98 @@ def test_rate_limiter_keys_are_independent():
 # -- Tick normalization ----------------------------------------------------------------
 
 
-def test_normalize_tick_parses_common_keys():
-    tick = normalize_tick(
-        {"instrument_token": "11536", "ltp": "123.45", "exchange_segment": "bse_fo"},
-        now=datetime(2025, 1, 15, tzinfo=UTC),
+_NOW = datetime(2025, 1, 15, tzinfo=UTC)
+
+
+def _scrip(**kw):
+    base = dict(
+        exchange_segment="nse_fo", instrument_token="49081", trading_symbol="NIFTY25JAN23000CE",
+        level=4, last_traded_price=123.45, open_price=1.0, high_price=1.0, low_price=1.0,
+        close_price=1.0, average_trade_price=1.0, last_trade_time=1, last_update_time=1,
+        last_trade_qty=75, total_buy_quantity=1, total_sell_quantity=1, volume_traded_today=5000,
+        open_interest=987600, net_change=0.0, net_change_percent=0.0, upper_circuit_limit=1.0,
+        lower_circuit_limit=1.0, yearly_high=1.0, yearly_low=1.0, total_traded_value=1.0,
+        market_lot=75, precision=2, multiplier=1,
     )
+    base.update(kw)
+    return SFeedScrip(**base)
+
+
+def _lite(**kw):
+    base = dict(
+        exchange_segment="nse_cm", instrument_token="26000", last_traded_price=23500.5,
+        last_trade_time=1, last_trade_qty=0, close_price=1.0, net_change=0.0,
+        net_change_percent=0.0, market_lot=1, precision=2, multiplier=1,
+    )
+    base.update(kw)
+    return SFeedScripLite(**base)
+
+
+def _index(**kw):
+    base = dict(
+        exchange_segment="nse_cm", instrument_token="26000", name="Nifty 50",
+        last_traded_price=23500.5, open_price=1.0, high_price=1.0, low_price=1.0,
+        close_price=1.0, change=0.0, net_change_percent=0.0, yearly_high=1.0, yearly_low=1.0,
+        last_trade_time=1, precision=2, multiplier=1.0,
+    )
+    base.update(kw)
+    return SFeedIndex(**base)
+
+
+def test_normalize_tick_scrip_keeps_oi_and_volume():
+    tick = normalize_tick(_scrip(), now=_NOW)
     assert tick is not None
-    assert tick.instrument_token == "11536"
+    assert tick.instrument_token == "49081"
+    assert tick.exchange_segment is ExchangeSegment.NSE_FO
     assert tick.ltp == Decimal("123.45")
-    assert tick.exchange_segment is ExchangeSegment.BSE_FO
+    assert tick.oi == 987600
+    assert tick.volume == 5000
+    assert tick.is_index is False
+    assert tick.timestamp == _NOW
 
 
-def test_normalize_tick_rejects_non_quote():
-    assert normalize_tick({"foo": "bar"}) is None
+def test_normalize_tick_scrip_lite_has_no_oi_or_volume():
+    tick = normalize_tick(_lite(exchange_segment="nse_fo", instrument_token="49081"), now=_NOW)
+    assert tick is not None
+    assert tick.ltp == Decimal("23500.5")
+    assert tick.oi is None and tick.volume is None
+    assert tick.is_index is False
+
+
+def test_normalize_tick_index_model_is_index():
+    tick = normalize_tick(_index(exchange_segment="bse_cm", instrument_token="1"), now=_NOW)
+    assert tick is not None
+    assert tick.is_index is True
+    assert tick.exchange_segment is ExchangeSegment.BSE_CM
+    assert tick.oi is None and tick.volume is None
+
+
+def test_normalize_tick_index_delivered_as_scrip_lite_on_cash_segment_is_index():
+    # subscribe_index() was observed delivering SFeedScripLite, not SFeedIndex.
+    tick = normalize_tick(_lite(exchange_segment="nse_cm"), now=_NOW)
+    assert tick is not None and tick.is_index is True
+
+
+@pytest.mark.parametrize("bad", [0, 0.0, -1.0, float("nan"), float("inf")])
+@pytest.mark.parametrize("make", [_scrip, _lite, _index])
+def test_normalize_tick_zero_or_invalid_price_is_no_tick(make, bad):
+    assert normalize_tick(make(last_traded_price=bad)) is None
+
+
+def test_normalize_tick_missing_price_is_no_tick():
+    msg = _lite().model_copy(update={"last_traded_price": None})  # bypasses validation
+    assert normalize_tick(msg) is None
+
+
+def test_normalize_tick_unknown_segment_or_blank_token_is_no_tick():
+    assert normalize_tick(_scrip(exchange_segment="mcx_fo")) is None
+    assert normalize_tick(_scrip(instrument_token="")) is None
+
+
+def test_normalize_tick_rejects_non_quote_messages():
+    assert normalize_tick(SFeedMarketStatus(exchange_segment="nse_fo", status_code=1, status="x")) is None
+    assert normalize_tick({"instrument_token": "1", "ltp": "5"}) is None  # raw dicts: v2, gone
+    assert normalize_tick(None) is None
 
 
 # -- Stale-feed detection --------------------------------------------------------------

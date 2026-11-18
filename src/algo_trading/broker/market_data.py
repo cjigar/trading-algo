@@ -18,6 +18,8 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from neo_api_client import SFeedIndex, SFeedScrip, SFeedScripLite
+
 from algo_trading.domain.enums import ExchangeSegment
 from algo_trading.domain.models import Tick
 from algo_trading.observability.logging import get_logger
@@ -27,42 +29,59 @@ log = get_logger("broker.market_data")
 TickCallback = Callable[[Tick], None]
 
 
-def normalize_tick(raw: dict, *, now: datetime | None = None) -> Tick | None:
-    """Convert a raw Kotak quote message into a :class:`Tick`, or None if not a quote.
+_QUOTE_TYPES = (SFeedScrip, SFeedScripLite, SFeedIndex)
+_CASH_SEGMENTS = frozenset({ExchangeSegment.NSE_CM, ExchangeSegment.BSE_CM})
 
-    Kotak messages vary; we accept common LTP keys and an instrument-token/segment pair.
+
+def normalize_tick(msg: object, *, now: datetime | None = None) -> Tick | None:
+    """Convert a typed v3 feed message into a :class:`Tick`, or None if it is not a usable quote.
+
+    Dispatch is on the message *type*, never on what was subscribed. Only ``SFeedScrip``,
+    ``SFeedScripLite`` and ``SFeedIndex`` are quotes; anything else (market status, CAS, raw v2
+    dicts) yields None. ``open_interest`` / ``volume_traded_today`` exist only on ``SFeedScrip``;
+    the lite and index models give ``oi``/``volume`` of None.
+
+    A missing, non-finite, zero or negative ``last_traded_price`` is not a price: it yields None,
+    never a ``Tick(ltp=0)`` (marking an open short at 0 would show a fabricated profit).
+
+    ``is_index``: ``type`` is a fixed per-class literal (``"index"`` only for ``SFeedIndex``), and
+    the feed was observed delivering ``SFeedScripLite`` for ``subscribe_index()``, so neither the
+    class nor ``type`` alone is reliable. We treat a tick as an index if it is an ``SFeedIndex``
+    OR it arrives on a cash segment (nse_cm/bse_cm): this system quotes only index spot on cash
+    segments; all tradable options are on nse_fo/bse_fo.
     """
-    token = raw.get("instrument_token") or raw.get("tk") or raw.get("token")
-    ltp_raw = raw.get("ltp") or raw.get("last_traded_price") or raw.get("lp")
-    if token is None or ltp_raw is None:
+    if not isinstance(msg, _QUOTE_TYPES):
+        return None
+    token = str(msg.instrument_token or "").strip()
+    if not token:
         return None
     try:
-        ltp = Decimal(str(ltp_raw))
-    except (InvalidOperation, ValueError):
-        return None
-    seg_raw = raw.get("exchange_segment") or raw.get("e") or ExchangeSegment.NSE_FO.value
-    try:
-        segment = ExchangeSegment(seg_raw)
+        segment = ExchangeSegment(msg.exchange_segment)
     except ValueError:
-        segment = ExchangeSegment.NSE_FO
+        return None  # a segment we do not trade: do not guess one
+    ltp = _positive_price(msg.last_traded_price)
+    if ltp is None:
+        return None
     return Tick(
-        instrument_token=str(token),
+        instrument_token=token,
         exchange_segment=segment,
         ltp=ltp,
         timestamp=now or datetime.now(UTC),
-        is_index=bool(raw.get("is_index", False)),
-        oi=_int_or_none(raw.get("oi") or raw.get("openInterest") or raw.get("OI") or raw.get("oI")),
-        volume=_int_or_none(raw.get("volume") or raw.get("vol") or raw.get("v") or raw.get("ltq")),
+        is_index=isinstance(msg, SFeedIndex) or segment in _CASH_SEGMENTS,
+        oi=getattr(msg, "open_interest", None),
+        volume=getattr(msg, "volume_traded_today", None),
     )
 
 
-def _int_or_none(value: object) -> int | None:
-    if value in (None, ""):
+def _positive_price(value: object) -> Decimal | None:
+    """A finite price strictly greater than zero, else None."""
+    if value is None or isinstance(value, bool):
         return None
     try:
-        return int(float(value))  # type: ignore[arg-type]
-    except (ValueError, TypeError):
+        price = Decimal(str(value))
+    except (InvalidOperation, ValueError):
         return None
+    return price if price.is_finite() and price > 0 else None
 
 
 class FeedHandler:
