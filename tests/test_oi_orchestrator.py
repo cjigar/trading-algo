@@ -195,6 +195,7 @@ def _rest_resp(ce_oi, pe_oi):
 
 def _build_neo(scrip, engine, neo):
     s = _oi_settings()
+    object.__setattr__(s, "oi_underlyings", [Underlying.NIFTY])  # .env may list SENSEX too
     orch = Orchestrator(s, scrip_master=scrip, broker=PaperBroker(), repo=Repository(engine),
                         neo_client=neo)
     orch.register_index_token(IDX, Underlying.NIFTY)
@@ -232,3 +233,51 @@ def test_no_neo_client_makes_no_chain_call(scrip, engine):
     _feed_chain(orch, ce_oi=5000, pe_oi=1000)
     orch.evaluate_oi(now=FRIDAY)
     assert orch.positions.open_position_count() == 1
+
+
+# -- Fix round 1: rotation + observable fallback -------------------------------------------
+
+
+def _two_underlying_orch(scrip, engine, neo):
+    s = _oi_settings()
+    object.__setattr__(s, "oi_underlyings", [Underlying.NIFTY, Underlying.SENSEX])
+    orch = Orchestrator(s, scrip_master=scrip, broker=PaperBroker(), repo=Repository(engine),
+                        neo_client=neo)
+    orch.register_index_token(IDX, Underlying.NIFTY)
+    orch.start_session()
+    return orch
+
+
+def test_two_underlyings_never_share_a_burst(scrip, engine):
+    neo = _ChainNeo(_rest_resp(1000, 5000))
+    orch = _two_underlying_orch(scrip, engine, neo)
+    orch.refresh_chain_snapshots()
+    assert [c["underlying"] for c in neo.calls] == ["NIFTY"]  # one call per cycle
+    orch.refresh_chain_snapshots()
+    assert [c["underlying"] for c in neo.calls] == ["NIFTY", "SENSEX"]  # rotated, never both
+    orch.refresh_chain_snapshots()
+    assert [c["underlying"] for c in neo.calls][-1] == "NIFTY"
+    assert [c["exchange"] for c in neo.calls][:2] == ["nse_fo", "bse_fo"]
+
+
+def test_fallback_is_observable_counter_and_throttled_warning(scrip, engine):
+    from structlog.testing import capture_logs
+    orch = _build_neo(scrip, engine, _ChainNeo({"call": [], "put": []}))
+    with capture_logs() as logs:
+        for _ in range(12):
+            orch.refresh_chain_snapshots()
+    assert orch.chain_refresh_failures[Underlying.NIFTY] == 12
+    assert orch.chain_refresh_failures_total[Underlying.NIFTY] == 12
+    warns = [e for e in logs if e["event"] == "option_chain_refresh_failing_using_feed"]
+    assert [e["consecutive_failures"] for e in warns] == [1, 10]  # throttled, not per cycle
+
+
+def test_success_resets_consecutive_failures(scrip, engine):
+    neo = _ChainNeo({"call": [], "put": []})
+    orch = _build_neo(scrip, engine, neo)
+    _feed_chain(orch, ce_oi=5000, pe_oi=1000)
+    orch.refresh_chain_snapshots()
+    assert orch.chain_refresh_failures[Underlying.NIFTY] == 1
+    neo.resp = _rest_resp(1000, 5000)
+    orch.refresh_chain_snapshots()
+    assert orch.chain_refresh_failures[Underlying.NIFTY] == 0

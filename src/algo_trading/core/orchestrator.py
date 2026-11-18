@@ -112,6 +112,9 @@ class Orchestrator:
 
         self._oi_mode = self._settings.strategy == "oi_selling"
         self._short_tokens: dict[str, Any] = {}  # option token -> Instrument (open shorts)
+        self._chain_rotation = 0  # which traded underlying refreshes its REST chain next
+        self.chain_refresh_failures: dict[Underlying, int] = {}  # consecutive, reset on success
+        self.chain_refresh_failures_total: dict[Underlying, int] = {}
         self._oi_chains: dict[Underlying, Any] = {}  # underlying -> OptionChainManager
         self._oi_strategies: dict[Underlying, Any] = {}  # underlying -> OiSellingStrategy
         if self._oi_mode:
@@ -664,16 +667,34 @@ class Orchestrator:
         except Exception:  # noqa: BLE001
             log.exception("option_chain_client_unavailable")
             return
-        for u in self._oi_strategies:
-            chain = self._oi_chains.get(u)
-            if chain is None:
-                continue
-            try:
-                rows = client.option_chain(u, count=self._settings.strike_window)
-                if not chain.apply_chain_snapshot(rows):
-                    log.warning("option_chain_fallback_to_feed", underlying=u.value)
-            except Exception as exc:  # noqa: BLE001 - degrade to the feed-derived chain
-                log.warning("option_chain_failed_using_feed", underlying=u.value, error=str(exc)[:200])
+        # ROTATION: one underlying per cycle. The endpoint rate-limits hard (a second call inside
+        # ~10s is rejected), so two back-to-back calls would starve the second underlying on
+        # every cycle. With N underlyings each refreshes every N cycles; the manager's freshness
+        # window is 3 cycles, so this holds for N <= 2 (N=3 would sit exactly at the limit).
+        order = list(self._oi_strategies)
+        if not order:
+            return
+        u = order[self._chain_rotation % len(order)]
+        self._chain_rotation += 1
+        chain = self._oi_chains.get(u)
+        if chain is None:
+            return
+        try:
+            rows = client.option_chain(u, count=self._settings.strike_window)
+            ok = chain.apply_chain_snapshot(rows)
+            reason = "snapshot rejected"
+        except Exception as exc:  # noqa: BLE001 - degrade to the feed-derived chain
+            ok, reason = False, f"call failed: {str(exc)[:200]}"
+        if ok:
+            self.chain_refresh_failures[u] = 0
+            return
+        # Observable, not noisy: a counter always, a WARNING on the first miss and every 10th
+        # consecutive one, so a permanently-starved underlying cannot look like normal operation.
+        n = self.chain_refresh_failures[u] = self.chain_refresh_failures.get(u, 0) + 1
+        self.chain_refresh_failures_total[u] = self.chain_refresh_failures_total.get(u, 0) + 1
+        if n == 1 or n % 10 == 0:
+            log.warning("option_chain_refresh_failing_using_feed", underlying=u.value,
+                        consecutive_failures=n, reason=reason)
 
     def evaluate_oi(self, now: Any = None) -> None:
         """Run each underlying's OI strategy once (called on a timer). No-op outside OI mode /
