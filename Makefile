@@ -4,10 +4,9 @@
 install:
 	python3 -m pip install -e ".[dev]"
 
-# The Kotak SDK is installed from the VENDORED wheel: GitHub blocked the upstream repo on
-# 2026-11-05 ("Repository access blocked"), so pyproject's [broker] extra can no longer resolve.
+# The Kotak SDK (kotakneoapi 3.x, import name neo_api_client) comes from PyPI.
 install-broker:
-	python3 -m pip install -e ".[dev]" ./vendor/neo_api_client-2.0.0-py3-none-any.whl
+	python3 -m pip install -e ".[dev]" "kotakneoapi>=3.0.13,<4"
 
 lint:
 	ruff check src tests

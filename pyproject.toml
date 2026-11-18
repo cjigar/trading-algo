@@ -8,10 +8,9 @@ version = "0.1.0"
 description = "VWAP/price-action breakout algo for NIFTY & SENSEX weekly options via Kotak Neo"
 requires-python = ">=3.11"
 dependencies = [
-    # Kotak Neo v2 SDK is NOT on PyPI. Install it separately from the pinned tag:
-    #   pip install "git+https://github.com/Kotak-Neo/Kotak-neo-api-v2.git@v2.0.2#egg=neo_api_client"
-    # It is intentionally left out of this list so the rest of the package installs
-    # cleanly (and paper mode + the full test suite run without the broker SDK).
+    # The Kotak Neo SDK (`kotakneoapi` 3.x, import name `neo_api_client`) is intentionally left
+    # out of this list so paper mode installs without it. Install it with `make install-broker`
+    # (or build the image with INSTALL_BROKER=1): pip install "kotakneoapi>=3.0.13,<4"
     "pyotp>=2.9",
     "pydantic>=2.6",
     "pydantic-settings>=2.2",
@@ -37,12 +36,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# NOTE: there is deliberately no `broker` extra any more. It pointed at
-#   git+https://github.com/Kotak-Neo/Kotak-neo-api-v2.git@v2.0.2
-# which GitHub blocked on 2026-11-05 ("Repository access blocked"), and the SDK has never been
-# published to any package index. Install the SDK from the vendored wheel instead:
+# NOTE: there is deliberately no `broker` extra. The Kotak SDK is a normal PyPI package:
 #   make install-broker        (or build the image with INSTALL_BROKER=1)
-# See vendor/README.md for provenance.
 dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",

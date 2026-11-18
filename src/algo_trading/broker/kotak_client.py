@@ -39,9 +39,8 @@ def _load_neo_api():  # pragma: no cover - requires the external SDK
         from neo_api_client import NeoAPI
     except ImportError as exc:  # noqa: F841
         raise BrokerError(
-            "neo_api_client is not installed. Install it with `make install-broker`, which "
-            "uses the vendored wheel in vendor/ (the upstream repo was blocked by GitHub on "
-            "2026-11-05 and the SDK is on no package index). "
+            "neo_api_client is not installed. Install it with `make install-broker` "
+            "(it is the `kotakneoapi` 3.x package on PyPI). "
             "Live mode requires the Kotak Neo SDK."
         ) from exc
     return NeoAPI

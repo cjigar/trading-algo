@@ -277,3 +277,12 @@ def test_no_operator_instruction_points_at_the_blocked_repo():
         "These operator-facing instructions point at the blocked upstream repo; send them to "
         f"the vendored wheel (make install-broker) instead: {offenders}"
     )
+
+
+def test_sdk_is_v3_and_vendored_wheel_is_retired():
+    import pathlib
+
+    import neo_api_client
+
+    assert neo_api_client.__version__.startswith("3."), neo_api_client.__version__
+    assert not list((pathlib.Path(__file__).parents[1] / "vendor").glob("*.whl"))
