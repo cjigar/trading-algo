@@ -94,6 +94,16 @@ def _classify_typed(exc: Exception) -> BrokerError | None:
     return None
 
 
+# WRITES: never retry an ambiguous failure. A timeout / network / server / websocket error on
+# place_order, modify_order or cancel_order does not tell us whether the request reached the
+# broker, so re-sending can create a second live order. The ``tag`` we send is only an order-feed
+# correlation tag, NOT a broker-side dedupe key. Only RateLimitError is safe to retry on a write:
+# a rate-limited request was rejected, never executed. Ambiguous write failures surface as
+# non-retryable and the reconcile path (refresh_broker_account) picks up the true state.
+# Reads (positions, limits, reports, quotes, ...) stay fully retryable. Do not "fix" this asymmetry.
+_WRITE_METHODS = frozenset({"place_order", "modify_order", "cancel_order"})
+
+
 def _should_retry(exc: BaseException) -> bool:
     """Retry transient BrokerErrors only. Re-authenticating and rejections are not fixed by
     re-sending the same request."""
@@ -134,8 +144,9 @@ class KotakClient:
             raise AuthError("No authenticated Kotak client bound; log in first.")
         # The SDK does not raise on a pre-2FA read: positions() answers with an error dict that
         # _as_list would turn into a plausible-looking (or empty) list, i.e. "flat account".
-        # Its own session state is the source of truth, so assert it. Test fakes that carry no
-        # ``configuration`` are skipped.
+        # (configuration.edit_token / edit_sid are kotakneoapi 3.0.13 internals -- recheck on an
+        # SDK bump.) The SDK's own session state is the source of truth, so assert it.
+        # Test fakes that carry no ``configuration`` are skipped.
         cfg = getattr(self._neo, "configuration", None)
         if cfg is not None and not (
             getattr(cfg, "edit_token", None) and getattr(cfg, "edit_sid", None)
@@ -275,15 +286,25 @@ class KotakClient:
             raise  # terminal rejection: do not retry
         except Exception as exc:  # noqa: BLE001 - normalize SDK errors
             typed = _classify_typed(exc)
+            # Ambiguous on a write (see _WRITE_METHODS): surface, do not retry. Typed
+            # auth/rejection errors keep their own class (already non-retryable).
+            if (
+                typed is not None
+                and method in _WRITE_METHODS
+                and not isinstance(exc, _SdkRateLimitError)
+                and not isinstance(typed, (AuthError, OrderRejected))
+            ):
+                typed.retryable = False  # type: ignore[attr-defined]
             if typed is not None:
                 raise typed from exc
             # Fallback for bare exceptions the SDK still raises.
             msg = str(exc).lower()
             if any(frag in msg for frag in _AUTH_FRAGMENTS):
                 raise AuthError(str(exc)) from exc
-            if any(frag in msg for frag in _RETRYABLE_FRAGMENTS):
-                raise BrokerError(str(exc)) from exc  # retried by tenacity
-            raise BrokerError(str(exc)) from exc
+            err = BrokerError(str(exc))  # retried by tenacity unless it is a write
+            if method in _WRITE_METHODS and not isinstance(exc, _SdkRateLimitError):
+                err.retryable = False  # type: ignore[attr-defined]
+            raise err from exc
 
     # -- Response interpretation (adjust here if live shape differs) --------------------
 

@@ -369,3 +369,76 @@ def test_session_manager_builds_client_with_bounded_timeout():
     assert seen["timeout"] == settings.broker_timeout_seconds
     assert seen["timeout"] is not None and seen["timeout"] > 0
     assert seen["consumer_key"] is not None  # untouched
+
+
+# -- writes never retry an ambiguous failure --------------------------------------------
+
+
+def _neo_raising_on(method: str, exc: Exception):
+    class _Neo:
+        calls = 0
+
+    def _fn(self, **_kw):
+        type(self).calls += 1
+        raise exc
+
+    setattr(_Neo, method, _fn)
+    return _Neo
+
+
+def _invoke_write(client: KotakClient, method: str) -> None:
+    if method == "place_order":
+        client.place_order(make_order_request(client_tag="ctw"))
+    elif method == "modify_order":
+        client.modify_order("OID1", price="1")
+    else:
+        client.cancel_order("OID1")
+
+
+@pytest.mark.parametrize("method", ["place_order", "modify_order", "cancel_order"])
+@pytest.mark.parametrize("exc_name", ["TimeoutError", "NetworkError", "ServerError", "WebSocketError"])
+def test_write_is_attempted_once_on_ambiguous_failure(monkeypatch, method, exc_name):
+    import neo_api_client
+
+    from algo_trading.broker.base import BrokerError
+
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _s: None)
+    neo_cls = _neo_raising_on(method, getattr(neo_api_client, exc_name)("zzz"))
+    with pytest.raises(BrokerError):
+        _invoke_write(KotakClient(get_settings(), neo_client=neo_cls()), method)
+    assert neo_cls.calls == 1
+
+
+@pytest.mark.parametrize("method", ["place_order", "modify_order", "cancel_order"])
+def test_write_retries_rate_limit(monkeypatch, method):
+    import neo_api_client
+
+    from algo_trading.broker.base import BrokerError
+
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _s: None)
+    neo_cls = _neo_raising_on(method, neo_api_client.RateLimitError("zzz"))
+    with pytest.raises(BrokerError):
+        _invoke_write(KotakClient(get_settings(), neo_client=neo_cls()), method)
+    assert neo_cls.calls == 3
+
+
+def test_write_bare_timeout_fallback_is_not_retried(monkeypatch):
+    from algo_trading.broker.base import BrokerError
+
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _s: None)
+    neo_cls = _neo_raising_on("place_order", RuntimeError("request timeout"))
+    with pytest.raises(BrokerError):
+        _invoke_write(KotakClient(get_settings(), neo_client=neo_cls()), "place_order")
+    assert neo_cls.calls == 1
+
+
+def test_read_timeout_is_still_retried(monkeypatch):
+    import neo_api_client
+
+    from algo_trading.broker.base import BrokerError
+
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _s: None)
+    neo_cls = _neo_raising_on("positions", neo_api_client.TimeoutError("zzz"))
+    with pytest.raises(BrokerError):
+        KotakClient(get_settings(), neo_client=neo_cls()).positions()
+    assert neo_cls.calls == 3
