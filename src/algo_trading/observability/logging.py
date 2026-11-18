@@ -197,7 +197,9 @@ _sdk_filter = SdkScrubFilter()
 
 def _install_sdk_filter() -> None:
     sdk_root = logging.getLogger(_SDK_LOGGER_NAME)
-    targets: list[logging.Filterer] = [sdk_root]
+    # .rest is named explicitly: the SDK creates its child loggers lazily, so a loggerDict walk
+    # alone finds none in a fresh process.
+    targets: list[logging.Filterer] = [sdk_root, logging.getLogger(f"{_SDK_LOGGER_NAME}.rest")]
     targets.extend(
         lg
         for name, lg in list(logging.root.manager.loggerDict.items())

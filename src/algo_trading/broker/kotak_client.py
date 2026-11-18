@@ -1,7 +1,9 @@
 """Kotak Neo broker client wrapper.
 
-This is the ONLY module that imports ``neo_api_client``. The import is lazy so the SDK is
-only loaded when a live client is actually built (the SDK is a hard dependency). The wrapper:
+This is the only module that imports ``neo_api_client`` for broker use (via ``_load_neo_api``).
+The SDK is a hard dependency and is also imported eagerly -- at import of
+``algo_trading.observability.logging`` -- so its credential-scrubbing log filter is installed in
+every process, before any login. Do not assume the SDK is loaded lazily. The wrapper:
   - converts typed domain objects to the SDK's string parameters,
   - selects the correct exchange segment (nse_fo for NIFTY, bse_fo for SENSEX),
   - retries transient failures (tenacity),
