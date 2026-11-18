@@ -249,8 +249,8 @@ class KotakClient:
         )
         if isinstance(resp, dict):
             err = resp.get("Error") or resp.get("error") or resp.get("errMsg") or resp.get("fault")
-            if err:
-                raise BrokerError(f"historical_data error: {err}", retryable=False)
+            if err or str(resp.get("status", "")).upper() == "ERROR":
+                raise BrokerError(f"historical_data error: {err or resp.get('message') or resp}", retryable=False)
         rows = self._as_list_strict(resp)
         step = timedelta(minutes=timeframe_minutes)
         out: dict[datetime, Candle] = {}
@@ -262,10 +262,11 @@ class KotakClient:
 
     @staticmethod
     def _as_list_strict(resp: Any) -> list:
-        """The candle rows of a historical_data response, or [] for any other shape."""
-        if isinstance(resp, dict):
-            resp = resp.get("data", resp.get("candles"))
-        return resp if isinstance(resp, list) else []
+        """The candle rows of a historical_data response, or [] for any other shape.
+        Live shape: ``{"status": "SUCCESS", "data": {"candles": [[t, o, h, l, c, v], ...]}}``."""
+        data = resp.get("data") if isinstance(resp, dict) else None
+        rows = data.get("candles") if isinstance(data, dict) else None
+        return rows if isinstance(rows, list) else []
 
     def quotes(self, tokens: list[tuple[str, str]]) -> dict[str, Decimal]:
         """Batched REST LTP lookup — one call for every token.
@@ -410,9 +411,9 @@ _ROW_FIELDS = {
 
 
 def _parse_history_time(raw: Any) -> datetime | None:
-    """A historical row's start time as tz-aware IST. Epoch seconds/ms are absolute; a naive string
-    is read as IST wall-clock (the exchange's clock). NOTE: the live response shape has not been
-    verified against the real backend -- this is deliberately tolerant and drops what it can't read."""
+    """A historical row's start time (the bucket OPEN) as tz-aware IST. The live backend sends an
+    explicit offset (``2026-11-16T09:15:00+0530``) which is honoured; epoch seconds/ms are absolute.
+    A NAIVE string is a parse failure (None): a silently shifted candle is worse than a missing one."""
     try:
         if isinstance(raw, bool):
             return None
@@ -421,7 +422,7 @@ def _parse_history_time(raw: Any) -> datetime | None:
             return datetime.fromtimestamp(n / 1000 if n > 1e11 else n, _IST)
         if isinstance(raw, str):
             dt = datetime.fromisoformat(raw.strip())
-            return dt.astimezone(_IST) if dt.tzinfo is not None else dt.replace(tzinfo=_IST)
+            return dt.astimezone(_IST) if dt.tzinfo is not None else None
     except (ValueError, OverflowError, OSError):
         return None
     return None

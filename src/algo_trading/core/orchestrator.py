@@ -53,7 +53,13 @@ class LiveModeNotArmedError(RuntimeError):
 
 _IST = ZoneInfo("Asia/Kolkata")
 _HISTORY_INTERVALS = {1: "1min", 3: "3min", 5: "5min", 10: "10min", 15: "15min", 30: "30min", 60: "60min"}
-_INDEX_SEGMENT = {Underlying.NIFTY: "nse_cm", Underlying.BANKNIFTY: "nse_cm", Underlying.SENSEX: "bse_cm"}
+# historical_data addresses an index by NAME, not by the websocket token: "nse_cm|26000" is
+# rejected ("Invalid neosymbol") while "nse_cm|Nifty 50" works (probed live).
+_INDEX_NEOSYMBOL = {
+    Underlying.NIFTY: "nse_cm|Nifty 50",
+    Underlying.BANKNIFTY: "nse_cm|Nifty Bank",
+    Underlying.SENSEX: "bse_cm|SENSEX",
+}
 _BACKFILL_LOOKBACK_DAYS = 5
 
 
@@ -85,6 +91,7 @@ class Orchestrator:
         self._settings = settings or get_settings()
         self._secrets = secrets
         self._neo_client = neo_client  # authenticated Kotak client (live mode)
+        self.index_backfill_unavailable = False  # set when the broker rejects the index symbol
         self._coordinator: Any = None  # LiveFeedCoordinator, set by attach_live_feeds()
         self._last_feed_recovery: float | None = None  # monotonic ts of the last stale-feed reconnect
         self._broker_marked_tokens: set[str] = set()  # broker-position tokens subscribed for M2M pricing
@@ -601,9 +608,8 @@ class Orchestrator:
         existing cold-start behaviour. A READ only; no order is touched. Candle times are stored
         naive UTC by the repository; nothing tz-aware is persisted from here."""
         interval = _HISTORY_INTERVALS.get(timeframe_minutes)
-        token = self._settings.index_token_for(underlying)
-        segment = _INDEX_SEGMENT.get(underlying)
-        if self._neo_client is None or interval is None or not token or segment is None:
+        neosymbol = _INDEX_NEOSYMBOL.get(underlying)
+        if self._neo_client is None or interval is None or neosymbol is None:
             return 0
         try:
             from algo_trading.broker.kotak_client import KotakClient
@@ -613,13 +619,23 @@ class Orchestrator:
             )
             now = datetime.now(_IST)
             candles = client.historical_candles(
-                _underlying_symbol(underlying), f"{segment}|{token}", interval, timeframe_minutes,
+                _underlying_symbol(underlying), neosymbol, interval, timeframe_minutes,
                 from_date=(now - timedelta(days=lookback)).date().isoformat(),
                 to_date=now.date().isoformat(), closed_before=now,
             )
             for candle in candles:
                 self._repo.upsert_nifty_candle(underlying.value, timeframe_minutes, candle)
-        except Exception:  # noqa: BLE001 - history is an optimisation; degrade to a cold start
+        except Exception as exc:  # noqa: BLE001 - history is an optimisation; degrade to a cold start
+            if "invalid neosymbol" in str(exc).lower():
+                if not self.index_backfill_unavailable:  # announce once, not per timeframe/start
+                    log.error(
+                        "index_backfill_unavailable",
+                        detail="broker rejected the index symbol for historical_data; "
+                        "indicators will start cold",
+                        neosymbol=neosymbol,
+                    )
+                self.index_backfill_unavailable = True
+                return 0
             log.exception("candle_backfill_failed", underlying=underlying.value, tf=timeframe_minutes)
             return 0
         log.info("candle_backfill", underlying=underlying.value, tf=timeframe_minutes, candles=len(candles))

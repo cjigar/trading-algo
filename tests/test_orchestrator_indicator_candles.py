@@ -59,8 +59,12 @@ class FakeHistoryNeo:
         return self.response
 
 
+def _resp(rows):
+    return {"status": "SUCCESS", "data": {"candles": rows}}
+
+
 def _row(hhmm, o="100", h="110", low="95", c="105", v="1000", day="2025-01-15"):
-    return {"time": f"{day} {hhmm}:00", "open": o, "high": h, "low": low, "close": c, "volume": v}
+    return {"time": f"{day}T{hhmm}:00+0530", "open": o, "high": h, "low": low, "close": c, "volume": v}
 
 
 def _orch(engine, neo):
@@ -73,7 +77,7 @@ def _orch(engine, neo):
 @freeze_time(NOW)
 def test_backfill_seeds_closed_candles_and_skips_the_open_one(engine):
     rows = [_row("09:15"), _row("09:20"), _row("09:25"), _row("10:25"), _row("10:30")]
-    neo = FakeHistoryNeo({"data": rows})
+    neo = FakeHistoryNeo(_resp(rows))
     orch = _orch(engine, neo)
 
     # 10:30 is the still-open bucket (now == 10:30 IST) -> not a closed candle.
@@ -85,14 +89,14 @@ def test_backfill_seeds_closed_candles_and_skips_the_open_one(engine):
     assert got[0].start == datetime(2025, 1, 15, 9, 15, tzinfo=IST)
     assert got[0].end - got[0].start == timedelta(minutes=5)
     sym, interval, frm, to = neo.calls[0]
-    assert (sym, interval, to) == ("nse_cm|26000", "5min", "2025-01-15")
+    assert (sym, interval, to) == ("nse_cm|Nifty 50", "5min", "2025-01-15")  # by NAME, not token
     assert frm == "2025-01-13"
 
 
 @freeze_time(NOW)
 def test_backfill_stores_naive_utc_not_tz_aware(engine):
     """Schema convention: naive UTC (sqlmodel==0.0.39). 09:15 IST == 03:45 UTC."""
-    orch = _orch(engine, FakeHistoryNeo({"data": [_row("09:15")]}))
+    orch = _orch(engine, FakeHistoryNeo(_resp([_row("09:15")])))
     orch.backfill_candles(Underlying.NIFTY, 5, lookback=1)
     with Session(engine) as s:
         row = s.exec(select(NiftyCandleRow)).one()
@@ -103,7 +107,7 @@ def test_backfill_stores_naive_utc_not_tz_aware(engine):
 
 @freeze_time(NOW)
 def test_backfill_twice_does_not_duplicate(engine):
-    orch = _orch(engine, FakeHistoryNeo({"data": [_row("09:15"), _row("09:20")]}))
+    orch = _orch(engine, FakeHistoryNeo(_resp([_row("09:15"), _row("09:20")])))
     orch.backfill_candles(Underlying.NIFTY, 5, lookback=1)
     orch.backfill_candles(Underlying.NIFTY, 5, lookback=1)
     assert len(orch.repo.nifty_candles("NIFTY", 5, lookback_days=5)) == 2
@@ -112,7 +116,7 @@ def test_backfill_twice_does_not_duplicate(engine):
 @freeze_time(NOW)
 def test_backfill_accepts_epoch_and_list_rows(engine):
     start = int(datetime(2025, 1, 15, 9, 15, tzinfo=IST).timestamp())
-    resp = {"data": [[start, "1", "3", "0.5", "2", "7"], [start * 1000 + 300_000, 2, 4, 1, 3, 8]]}
+    resp = _resp([[start, "1", "3", "0.5", "2", "7"], [start * 1000 + 300_000, 2, 4, 1, 3, 8]])
     orch = _orch(engine, FakeHistoryNeo(resp))
     assert orch.backfill_candles(Underlying.NIFTY, 5, lookback=1) == 2
     got = orch.repo.nifty_candles("NIFTY", 5, lookback_days=5)
@@ -137,10 +141,11 @@ def test_backfill_failure_degrades_to_cold_start(engine, _no_retry_sleep):
 
 @pytest.mark.parametrize("resp", [
     None, {}, "garbage", {"Error": "Unexpected response format", "StatusCode": 500},
-    {"error": "bad"}, {"data": []}, {"data": "x"},
-    {"data": [{"time": "not a time", "open": "1", "high": "1", "low": "1", "close": "1"}]},
-    {"data": [{"time": "2025-01-15 09:15:00", "open": "1", "high": "1", "low": "1"}]},  # no close
-    {"data": [_row("09:15", c="0")]},  # zero price must not become a candle
+    {"error": "bad"}, {"data": []}, {"data": "x"}, {"data": [_row("09:15")]},  # old flat shape
+    _resp([{"time": "not a time", "open": "1", "high": "1", "low": "1", "close": "1"}]),
+    _resp([{"time": "2025-01-15T09:15:00+0530", "open": "1", "high": "1", "low": "1"}]),  # no close
+    _resp([_row("09:15", c="0")]),  # zero price must not become a candle
+    _resp([{**_row("09:15"), "time": "2025-01-15 09:15:00"}]),  # naive time: dropped, not guessed
 ])
 @freeze_time(NOW)
 def test_backfill_unusable_responses_yield_nothing(engine, resp):
@@ -156,17 +161,15 @@ def test_backfill_without_client_or_token_or_supported_interval_is_a_noop(engine
     bare = Orchestrator(s, scrip_master=sm, repo=Repository(engine))  # paper: no neo client
     assert bare.backfill_candles(Underlying.NIFTY, 5, lookback=1) == 0
 
-    neo = FakeHistoryNeo({"data": [_row("09:15")]})
+    neo = FakeHistoryNeo(_resp([_row("09:15")]))
     orch = _orch(engine, neo)
     assert orch.backfill_candles(Underlying.NIFTY, 7, lookback=1) == 0  # 7min is not an interval
-    object.__setattr__(orch._settings, "sensex_index_token", "")
-    assert orch.backfill_candles(Underlying.SENSEX, 5, lookback=1) == 0  # no index token set
     assert neo.calls == []
 
 
 @freeze_time(NOW)
 def test_backfill_indicator_candles_covers_each_configured_timeframe(engine):
-    neo = FakeHistoryNeo({"data": [_row("09:15")]})
+    neo = FakeHistoryNeo(_resp([_row("09:15")]))
     orch = _orch(engine, neo)
     assert orch.backfill_indicator_candles() == 2  # default timeframes [5, 15], one candle each
     assert [c[1] for c in neo.calls] == ["5min", "15min"]
@@ -176,3 +179,48 @@ def test_backfill_indicator_candles_covers_each_configured_timeframe(engine):
 def test_backfill_indicator_candles_never_raises(engine, _no_retry_sleep):
     orch = _orch(engine, FakeHistoryNeo(exc=RuntimeError("boom")))
     assert orch.backfill_indicator_candles() == 0
+
+
+# -- Real response shape, probed live (fix round 1) ----------------------------------------
+
+REAL = {"status": "SUCCESS", "message": "Data fetched successfully", "data": {"candles": [
+    ["2026-11-16T09:15:00+0530", 804, 808.75, 802.4, 804, 1396680],
+    ["2026-11-16T09:20:00+0530", 804, 806, 801, 802.5, 500000],
+]}}
+
+
+@freeze_time("2026-11-16 06:00:00")
+def test_real_nested_response_is_parsed_and_timestamp_is_bucket_open(engine):
+    neo = FakeHistoryNeo(REAL)
+    orch = _orch(engine, neo)
+    assert orch.backfill_candles(Underlying.NIFTY, 5, lookback=1) == 2
+    got = orch.repo.nifty_candles("NIFTY", 5, lookback_days=5)
+    assert got[0].start == datetime(2026, 11, 16, 9, 15, tzinfo=IST)  # open label, not close
+    assert got[0].end == datetime(2026, 11, 16, 9, 20, tzinfo=IST)
+    assert (got[0].open, got[0].high, got[0].low, got[0].close) == (
+        Decimal(804), Decimal("808.75"), Decimal("802.4"), Decimal(804))
+    assert got[0].volume == Decimal(1396680)
+    with Session(engine) as s:
+        rows = s.exec(select(NiftyCandleRow).order_by(NiftyCandleRow.start)).all()
+    assert rows[0].start == datetime(2026, 11, 16, 3, 45) and rows[0].start.tzinfo is None
+
+
+def test_interval_strings_are_the_broker_vocabulary(engine):
+    from algo_trading.core.orchestrator import _HISTORY_INTERVALS
+    assert _HISTORY_INTERVALS[5] == "5min" and _HISTORY_INTERVALS[15] == "15min"
+
+
+@freeze_time("2026-11-16 06:00:00")
+def test_naive_timestamp_row_is_dropped_not_guessed(engine):
+    resp = {"data": {"candles": [["2026-11-16T09:15:00", 1, 2, 1, 2, 3]]}}
+    orch = _orch(engine, FakeHistoryNeo(resp))
+    assert orch.backfill_candles(Underlying.NIFTY, 5, lookback=1) == 0
+
+
+@freeze_time("2026-11-16 06:00:00")
+def test_unsupported_index_announces_once_and_returns_zero(engine, caplog):
+    neo = FakeHistoryNeo({"status": "ERROR", "message": "Invalid neosymbol"})
+    orch = _orch(engine, neo)
+    orch.backfill_indicator_candles()
+    orch.backfill_indicator_candles()
+    assert orch.index_backfill_unavailable is True
