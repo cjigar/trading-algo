@@ -199,3 +199,41 @@ unknown". An unknown outcome must block further entries for that instrument unti
       executed); only an ambiguous failure arms the block. Cover the VWAP path too.
 - [ ] **Step 4:** Run it. Expected: PASS.
 - [ ] **Step 5:** Commit.
+
+---
+
+### Task 10: Restore the order feed on v3 (BLOCKS LIVE MODE)
+
+**Added 2026-11-18 after Task 6.** Like Task 9, this MUST land before live arming. Unlike Task 9
+this is a NEW regression introduced by the migration itself: v2 had a working order feed.
+
+**The defect (verified by the controller against the installed SDK):**
+- `NeoAPI.subscribe_to_orderfeed()` raises `NotImplementedError("Always. The legacy WebSocket has
+  been removed.")` (`neo_api.py:978`). Task 6 made `start()` survive this with a loud
+  `order_feed_unavailable` error rather than taking the market feed down with it.
+- The replacement is `NeoAPI.create_order_feed() -> OrderFeedWebSocket`, an ASYNC client that
+  bridges through the existing `SFeedThread` with no changes to the bridge.
+- **The real blocker:** `OrderData` has 18 fields and NONE of them is a client tag, remark or
+  `rmk` equivalent. `execution/order_manager.py` keys every fill on `OrderEvent.client_tag`
+  (`:56` `_pending: dict[str, OrderRequest]  # client_tag -> request`, `:79`, `:85`).
+
+**Why it blocks live mode:** with no order feed, fills are invisible between
+`broker_refresh_seconds` (5s) reconciles, so `ExitManager` never arms — a live position would
+carry no stop-loss, no target and no trailing stop in that window.
+
+**Interfaces:** a persisted `client_tag <-> broker_order_id` map established at submit time (the
+place-order response already returns the broker order id, and `record_new_order` already persists
+the PENDING order with its tag before submitting — the anchor exists). The order-feed handler
+then resolves `OrderData.order_id` back to the originating `client_tag`.
+
+- [ ] **Step 1:** Write the failing test — an order-feed fill carrying only `order_id` is
+      attributed to the right `OrderRequest` and arms the exit.
+- [ ] **Step 2:** Run it. Expected: FAIL (no mapping exists; the fill is unattributable).
+- [ ] **Step 3:** Implement the map + the `OrderFeedWebSocket` bridge. An unattributable fill must
+      be reported loudly, never silently dropped — an unseen fill is an unmanaged position.
+- [ ] **Step 4:** Run it. Expected: PASS.
+- [ ] **Step 5:** Commit.
+
+**Interaction with Task 9:** Task 9 blocks re-entry after an ambiguous submit until a reconcile
+proves whether the order exists. A working order feed is the faster, more precise signal for
+that, so Task 9 should not assume reconcile-only.
