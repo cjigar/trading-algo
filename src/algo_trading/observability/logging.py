@@ -6,6 +6,7 @@ like a known secret so credentials cannot leak into logs even if passed accident
 
 from __future__ import annotations
 
+import json
 import logging
 import logging.handlers
 import re
@@ -104,6 +105,100 @@ def configure_logging(log_dir: str | Path = "logs", level: int = logging.INFO) -
         logger_factory=structlog.stdlib.LoggerFactory(),
         cache_logger_on_first_use=True,
     )
+    configure_sdk_logging()
+
+
+# ---------------------------------------------------------------------------
+# Kotak SDK (neo_api_client) log hygiene
+# ---------------------------------------------------------------------------
+# The SDK logs every API error (status >= 400) at ERROR level with the full request ``body`` --
+# which for the login endpoints holds mobileNumber, ucc, mpin and totp (only totp is partially
+# masked). In Docker those records land in container logs, so we strip them before any handler
+# sees them. status_code / url / reason / request_id / response_body are kept for diagnosis.
+_SDK_LOGGER_NAME = "neo_api_client"
+_SDK_DROP_KEYS = frozenset({"body", "query_params", "headers", "request_body", "data", "params"})
+_SDK_SENSITIVE_KEY_RE = re.compile(
+    r"(mobile|ucc|mpin|totp|otp|password|secret|access_token|consumer_key|authorization|"
+    r"auth|sid|trade_token|view_token|edit_token|bearer_token)",
+    re.IGNORECASE,
+)
+# Fallback for free-form text: "key": "value" / key='value' / key=value
+_SDK_TEXT_SECRET_RE = re.compile(
+    r"""(?P<k>["']?(?:mobileNumber|ucc|mpin|totp|password|access_token|consumer_key|"""
+    r"""authorization|auth|sid)["']?\s*[:=]\s*)(?P<v>"[^"]*"|'[^']*'|[^\s,}]+)""",
+    re.IGNORECASE,
+)
+
+
+def _scrub_sdk_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: (_REDACTED if _SDK_SENSITIVE_KEY_RE.search(str(k)) else _scrub_sdk_value(v))
+            for k, v in value.items()
+            if str(k).lower() not in _SDK_DROP_KEYS
+        }
+    if isinstance(value, list | tuple):
+        return [_scrub_sdk_value(v) for v in value]
+    return value
+
+
+def _scrub_sdk_text(text: str) -> str:
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            return json.dumps(_scrub_sdk_value(parsed), default=str)
+    return _SDK_TEXT_SECRET_RE.sub(lambda m: f"{m.group('k')}{_REDACTED}", text)
+
+
+class SdkScrubFilter(logging.Filter):
+    """Drops request bodies and redacts credential-looking fields from ``neo_api_client`` records.
+
+    Handles both shapes the SDK/structlog can produce: a dict event (``wrap_for_formatter``) and a
+    pre-rendered JSON/text string. Never suppresses the record itself."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.msg, dict):
+                record.msg = _scrub_sdk_value(record.msg)
+            else:
+                record.msg = _scrub_sdk_text(record.getMessage())
+                record.args = ()
+        except Exception:  # noqa: BLE001 - fail closed: never let an unscrubbed record through
+            record.msg = "neo_api_client log record withheld (scrub failure)"
+            record.args = ()
+        return True
+
+
+_sdk_filter = SdkScrubFilter()
+
+
+def configure_sdk_logging() -> None:
+    """Install the scrub filter on every ``neo_api_client*`` logger and on the handlers of the
+    SDK's namespace logger. Idempotent; called from :func:`configure_logging`.
+
+    Importing the SDK logger module first guarantees the SDK's own loggers and handlers exist, so
+    a later lazy import cannot slip past the filter."""
+    try:
+        import neo_api_client.logger  # noqa: F401
+        import neo_api_client.rest  # noqa: F401
+    except ImportError:  # SDK absent: nothing of ours to scrub
+        pass
+
+    sdk_root = logging.getLogger(_SDK_LOGGER_NAME)
+    targets: list[logging.Filterer] = [sdk_root, logging.getLogger(f"{_SDK_LOGGER_NAME}.rest")]
+    targets.extend(
+        lg
+        for name, lg in list(logging.root.manager.loggerDict.items())
+        if name.startswith(f"{_SDK_LOGGER_NAME}.") and isinstance(lg, logging.Logger)
+    )
+    targets.extend(sdk_root.handlers)
+    for target in targets:
+        if _sdk_filter not in target.filters:
+            target.addFilter(_sdk_filter)
 
 
 def get_logger(name: str | None = None) -> structlog.stdlib.BoundLogger:
