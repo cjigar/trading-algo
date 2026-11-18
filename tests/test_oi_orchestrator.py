@@ -166,3 +166,69 @@ def test_orchestrator_purge_noop_in_days_mode(scrip, engine):
     orch = Orchestrator(s, scrip_master=scrip, broker=PaperBroker(), repo=repo)
     assert orch.purge_expired_snapshots(today=date(2025, 1, 22)) == 0
     assert {r.instrument_token for r in repo.latest_chain_state()} == {"EXP"}
+
+
+# -- option_chain() as the authoritative OI source (Task 8) --------------------------------
+
+
+class _ChainNeo:
+    def __init__(self, resp=None, exc=None):
+        self.resp, self.exc, self.calls = resp, exc, []
+
+    def option_chain(self, **kw):
+        self.calls.append(kw)
+        if self.exc:
+            raise self.exc
+        return self.resp
+
+
+def _rest_resp(ce_oi, pe_oi):
+    def row(k, ot, oi):
+        return {"inst": {"neoSymbol": f"nse_fo|{k}", "optType": ot, "strkPrc": str(k),
+                         "exp": "2099-01-30"},
+                "quote": {"ltp": "100.0000", "vol": "10"},
+                "oi": {"cur": str(oi), "prev": "1"}}
+    ks = range(22800, 23350, 50)
+    return {"call": [row(k, "CE", ce_oi) for k in ks], "put": [row(k + 1, "PE", pe_oi) for k in ks],
+            "common_data": {}, "future": {}, "future_contracts": [], "spot": {}}
+
+
+def _build_neo(scrip, engine, neo):
+    s = _oi_settings()
+    orch = Orchestrator(s, scrip_master=scrip, broker=PaperBroker(), repo=Repository(engine),
+                        neo_client=neo)
+    orch.register_index_token(IDX, Underlying.NIFTY)
+    orch.start_session()
+    return orch
+
+
+def test_rest_chain_overrides_feed_for_entry_decision(scrip, engine):
+    neo = _ChainNeo(_rest_resp(ce_oi=1000, pe_oi=5000))  # REST: PE dominates
+    orch = _build_neo(scrip, engine, neo)
+    _feed_chain(orch, ce_oi=5000, pe_oi=1000)  # feed (incomplete in reality) says CE
+    orch.evaluate_oi(now=FRIDAY)
+    assert orch.positions.position_for("NIFTY22900PE") is not None
+    assert neo.calls and neo.calls[0]["underlying"] == "NIFTY"
+
+
+def test_option_chain_failure_falls_back_to_feed(scrip, engine, monkeypatch):
+    from algo_trading.broker.kotak_client import KotakClient
+    monkeypatch.setattr(KotakClient._call.retry, "sleep", lambda _s: None)
+    orch = _build_neo(scrip, engine, _ChainNeo(exc=RuntimeError("too many request received")))
+    _feed_chain(orch, ce_oi=5000, pe_oi=1000)
+    orch.evaluate_oi(now=FRIDAY)  # must not raise
+    assert orch.positions.position_for("NIFTY23200CE") is not None  # feed-derived decision
+
+
+def test_empty_option_chain_falls_back_to_feed_not_zero(scrip, engine):
+    orch = _build_neo(scrip, engine, _ChainNeo({"call": [], "put": []}))
+    _feed_chain(orch, ce_oi=5000, pe_oi=1000)
+    orch.evaluate_oi(now=FRIDAY)
+    assert orch.positions.position_for("NIFTY23200CE") is not None
+
+
+def test_no_neo_client_makes_no_chain_call(scrip, engine):
+    orch = _build(scrip, engine)  # paper, neo_client=None
+    _feed_chain(orch, ce_oi=5000, pe_oi=1000)
+    orch.evaluate_oi(now=FRIDAY)
+    assert orch.positions.open_position_count() == 1

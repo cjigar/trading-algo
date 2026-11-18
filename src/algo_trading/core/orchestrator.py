@@ -647,6 +647,34 @@ class Orchestrator:
             self.backfill_candles(u, tf, _BACKFILL_LOOKBACK_DAYS) for (u, tf) in self._indicator_builders
         )
 
+    def refresh_chain_snapshots(self) -> None:
+        """Pull a complete chain from ``NeoAPI.option_chain`` for each TRADED underlying so the OI
+        aggregate the strategy decides on cannot be biased by a strike whose websocket
+        subscription never ticked. The per-strike feed stays running for the captured dataset and
+        is the fallback: any failure here logs and leaves the feed-derived chain in charge. A READ
+        only; never raises, never touches an order."""
+        if self._neo_client is None:
+            return
+        try:
+            from algo_trading.broker.kotak_client import KotakClient
+
+            client = self._broker if isinstance(self._broker, KotakClient) else KotakClient(
+                self._settings, neo_client=self._neo_client
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("option_chain_client_unavailable")
+            return
+        for u in self._oi_strategies:
+            chain = self._oi_chains.get(u)
+            if chain is None:
+                continue
+            try:
+                rows = client.option_chain(u, count=self._settings.strike_window)
+                if not chain.apply_chain_snapshot(rows):
+                    log.warning("option_chain_fallback_to_feed", underlying=u.value)
+            except Exception as exc:  # noqa: BLE001 - degrade to the feed-derived chain
+                log.warning("option_chain_failed_using_feed", underlying=u.value, error=str(exc)[:200])
+
     def evaluate_oi(self, now: Any = None) -> None:
         """Run each underlying's OI strategy once (called on a timer). No-op outside OI mode /
         when halted. Each strategy self-gates to its own weekdays (NIFTY Fri/Mon/Tue, SENSEX
@@ -656,6 +684,7 @@ class Orchestrator:
         from datetime import datetime
 
         when = now or datetime.now(UTC)
+        self.refresh_chain_snapshots()
         for strat in self._oi_strategies.values():
             for signal in strat.evaluate(when):
                 self._handle_short_signal(signal)

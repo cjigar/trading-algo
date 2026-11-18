@@ -11,6 +11,7 @@ broker.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
@@ -62,6 +63,9 @@ class OptionChainManager:
         self._quotes: dict[str, ChainQuote] = {}  # token -> latest quote
         self._vwap: dict[str, TickVWAP] = {}
         self._last_volume: dict[str, int] = {}
+        # Latest complete REST chain (NeoAPI.option_chain): (monotonic time, [(strike, type, oi)]).
+        self._rest: tuple[float, list[tuple[Decimal, OptionType, int]]] | None = None
+        self._rest_max_age = 3.0 * max(1, settings.chain_eval_seconds)
 
     # -- Index spot -> ATM window ------------------------------------------------------
 
@@ -169,10 +173,54 @@ class OptionChainManager:
     def chain_state(self) -> list[ChainQuote]:
         return list(self._quotes.values())
 
+    def apply_chain_snapshot(self, rows: list[dict]) -> bool:
+        """Adopt a REST ``option_chain`` snapshot as the OI source for strategy evaluation.
+
+        Accepted only when it is complete enough to trust: the right expiry and at least one CE and
+        one PE inside the strategy band. Anything else is rejected (logged) and the feed-derived
+        chain keeps driving -- a partial REST chain must never replace a fuller feed one. Returns
+        whether the snapshot was adopted.
+        """
+        if self._atm is None:
+            return False
+        want = self._resolver.current_week_expiry(self._underlying)
+        usable = [
+            (r["strike"], OptionType(r["option_type"]), int(r["oi"])) for r in rows
+            if r.get("oi") and (want is None or r.get("expiry") in (None, want))
+        ]
+        band = self._oi_band * self._step
+        in_band = [u for u in usable if abs(u[0] - self._atm) <= band]
+        sides = {u[1] for u in in_band}
+        if not rows or sides != {OptionType.CE, OptionType.PE}:
+            log.warning("option_chain_snapshot_rejected", underlying=self._underlying.value,
+                        rows=len(rows), usable=len(usable), in_band=len(in_band),
+                        expiry_mismatch=len(rows) - len(usable), expected_expiry=str(want))
+            return False
+        self._rest = (time.monotonic(), usable)
+        return True
+
+    @property
+    def oi_source(self) -> str:
+        """``rest`` while a fresh REST snapshot drives the aggregate, else ``feed``."""
+        if self._rest is not None and time.monotonic() - self._rest[0] <= self._rest_max_age:
+            return "rest"
+        return "feed"
+
     def aggregate_oi(self) -> tuple[int, int]:
         """(total CE OI, total PE OI) across the strategy's ATM ±strike_window band. The capture
-        window may be wider (for the chain view); OI aggregation stays on the central band."""
+        window may be wider (for the chain view); OI aggregation stays on the central band.
+
+        Prefers the latest fresh REST chain (complete and internally consistent); otherwise falls
+        back to the per-strike feed quotes (a strike that never ticked counts as 0 -- Task 11)."""
         band = self._oi_band * self._step
+        if self.oi_source == "rest" and self._rest is not None and self._atm is not None:
+            hits = [(t, oi) for (k, t, oi) in self._rest[1] if abs(k - self._atm) <= band]
+            return (sum(oi for t, oi in hits if t is OptionType.CE),
+                    sum(oi for t, oi in hits if t is OptionType.PE))
+        if self._rest is not None:
+            log.warning("option_chain_snapshot_stale", underlying=self._underlying.value,
+                        age_s=round(time.monotonic() - self._rest[0], 1))
+            self._rest = None  # announce once; the feed drives until the next good snapshot
         in_band = [
             q for q in self._quotes.values()
             if self._atm is not None and abs(q.instrument.strike - self._atm) <= band

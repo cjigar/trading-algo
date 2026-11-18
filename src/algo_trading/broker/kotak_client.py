@@ -18,7 +18,7 @@ live response shape differs.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -63,6 +63,7 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 from algo_trading.broker.base import AuthError, BrokerError, OrderRejected
 from algo_trading.broker.ratelimit import RateLimiter
 from algo_trading.config.settings import Settings
+from algo_trading.domain.enums import Underlying
 from algo_trading.domain.models import Candle, OrderRequest
 from algo_trading.observability.logging import get_logger
 
@@ -279,6 +280,55 @@ class KotakClient:
                         rows=len(rows), still_open=still_open)
         return [out[k] for k in sorted(out)]
 
+    def option_chain(
+        self, underlying: Underlying, expiry: str | None = None, count: int | None = None,
+    ) -> list[dict]:
+        """The option chain from ``NeoAPI.option_chain`` as snapshot rows (``strike``,
+        ``option_type``, ``instrument_token``, ``oi``, ``ltp``, ``volume`` plus ``prev_oi``,
+        ``oi_change`` and ``expiry``). A READ, so it goes through ``_call`` (bounded timeout,
+        status classification, full retry). ``count`` is strikes each side of ATM.
+
+        A row whose OI or LTP is absent, non-numeric or <= 0 is dropped, never zero-filled: a zero
+        OI silently biases the CE/PE aggregate the entry decision is computed from. Volume and the
+        previous-day OI are optional and become None when unreadable. An error payload raises
+        ``BrokerError`` so the caller degrades to the feed-derived chain.
+        """
+        kwargs: dict[str, Any] = {
+            "exchange": _CHAIN_EXCHANGE.get(underlying, "nse_fo"),
+            "underlying": underlying.value, "instrument_type": "option",
+        }
+        if expiry is not None:
+            kwargs["expiry"] = expiry
+        if count is not None:
+            kwargs["count"] = count
+        resp = self._call("option_chain", **kwargs)
+        if isinstance(resp, dict):
+            err = resp.get("Error") or resp.get("error") or resp.get("errMsg") or resp.get("fault")
+            if err or str(resp.get("status", "")).upper() == "ERROR":
+                raise BrokerError(f"option_chain error: {err or resp.get('message') or resp}", retryable=False)
+        lists = (
+            [resp.get("call"), resp.get("put")] if isinstance(resp, dict) else [None, None]
+        )
+        if not any(isinstance(x, list) for x in lists):
+            # SUCCESS-shaped but no call/put lists: the broker's shape changed.
+            log.warning("option_chain_no_lists", underlying=underlying.value,
+                        response_keys=sorted(resp) if isinstance(resp, dict) else type(resp).__name__)
+            return []
+        raw = [r for x in lists if isinstance(x, list) for r in x]
+        out: list[dict] = []
+        for r in raw:
+            parsed = _parse_chain_row(r)
+            if parsed is not None:
+                out.append(parsed)
+        dropped = len(raw) - len(out)
+        # "The broker gave us nothing" and "something we could not read" must never look the same.
+        if not raw:
+            log.warning("option_chain_empty", underlying=underlying.value)
+        elif dropped:
+            log.warning("option_chain_rows_unreadable", underlying=underlying.value,
+                        rows=len(raw), dropped=dropped, kept=len(out))
+        return out
+
     @staticmethod
     def _as_list_strict(resp: Any) -> list | None:
         """The candle rows of a historical_data response, or None if there is no candles list.
@@ -465,6 +515,51 @@ def _parse_history_row(row: Any, symbol: str, step: timedelta) -> Candle | None:
     if not all(x.is_finite() and x > 0 for x in (o, h, lo, c)) or not vol.is_finite() or vol < 0:
         return None
     return Candle(symbol=symbol, start=start, end=start + step, open=o, high=h, low=lo, close=c, volume=vol)
+
+
+_CHAIN_EXCHANGE = {Underlying.NIFTY: "nse_fo", Underlying.BANKNIFTY: "nse_fo", Underlying.SENSEX: "bse_fo"}
+
+
+def _positive_decimal(raw: Any) -> Decimal | None:
+    """A finite, strictly positive Decimal from a (usually string) numeric, else None."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        d = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return d if d.is_finite() and d > 0 else None
+
+
+def _parse_chain_row(row: Any) -> dict | None:
+    """One ``option_chain`` call/put entry as a snapshot row, or None if OI, LTP, strike, type or
+    token is not a readable positive value. Every numeric on the wire is a string."""
+    if not isinstance(row, dict):
+        return None
+    inst, quote, oi = row.get("inst"), row.get("quote"), row.get("oi")
+    if not (isinstance(inst, dict) and isinstance(quote, dict) and isinstance(oi, dict)):
+        return None
+    strike, cur_oi, ltp = (
+        _positive_decimal(inst.get("strkPrc")), _positive_decimal(oi.get("cur")),
+        _positive_decimal(quote.get("ltp")),
+    )
+    opt = str(inst.get("optType") or "").upper()
+    token = str(inst.get("neoSymbol") or "").rpartition("|")[2].strip()
+    if strike is None or cur_oi is None or ltp is None or opt not in ("CE", "PE") or not token:
+        return None
+    vol = _positive_decimal(quote.get("vol"))
+    prev = _positive_decimal(oi.get("prev"))
+    try:
+        expiry: date | None = date.fromisoformat(str(inst.get("exp")))
+    except ValueError:
+        expiry = None
+    return {
+        "strike": strike, "option_type": opt, "instrument_token": token,
+        "oi": int(cur_oi), "ltp": ltp, "volume": int(vol) if vol is not None else None,
+        "prev_oi": int(prev) if prev is not None else None,
+        "oi_change": int(cur_oi) - int(prev) if prev is not None else None,
+        "expiry": expiry,
+    }
 
 
 def _fmt(value: object) -> str:
