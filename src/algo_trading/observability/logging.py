@@ -90,6 +90,10 @@ def configure_logging(log_dir: str | Path = "logs", level: int = logging.INFO) -
     root.addHandler(handler)
     root.addHandler(console)
 
+    # Before structlog.configure: importing the SDK runs its own structlog.configure, which our
+    # configuration must override rather than be clobbered by.
+    configure_sdk_logging()
+
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,
@@ -105,7 +109,6 @@ def configure_logging(log_dir: str | Path = "logs", level: int = logging.INFO) -
         logger_factory=structlog.stdlib.LoggerFactory(),
         cache_logger_on_first_use=True,
     )
-    configure_sdk_logging()
 
 
 # ---------------------------------------------------------------------------
