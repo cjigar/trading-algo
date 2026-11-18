@@ -13,7 +13,15 @@ from algo_trading.domain.models import OrderRequest
 
 
 class BrokerError(Exception):
-    """Base error raised by broker implementations."""
+    """Base error raised by broker implementations.
+
+    ``retryable`` says whether re-sending the same request is safe. Callers that raise a
+    BrokerError for a WRITE must decide it explicitly; see ``kotak_client._WRITE_METHODS``.
+    """
+
+    def __init__(self, message: str = "", *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class AuthError(BrokerError):

@@ -114,10 +114,11 @@ class Settings(BaseSettings):
     # Cadence at which the loop polls the broker account (positions/orders/trades) so the dashboard
     # shows the live Kotak account, not a boot-time snapshot. Broker reads are not rate-limited.
     broker_refresh_seconds: int = 5
-    # Per-request timeout handed to NeoAPI(timeout=...). The SDK default is unbounded (None); the
-    # loop is single-threaded and shares its 1s cycle with the manual square-off path, so one hung
-    # broker call must not be able to block square-off. Not in EDITABLE_FIELDS: it is applied at
-    # client construction (login), so a hot edit would silently do nothing until the next login.
+    # Per-request timeout handed to NeoAPI(timeout=...). The SDK default is 30s (rest.py
+    # DEFAULT_TIMEOUT, used when timeout is None); 10s tightens it. The loop is single-threaded and
+    # shares its 1s cycle with the manual square-off path, so one hung broker call must not block
+    # square-off. Not in EDITABLE_FIELDS: it is applied at client construction (login), so a hot
+    # edit would silently do nothing until the next login.
     broker_timeout_seconds: int = Field(default=10, gt=0)
 
     # --- Telegram alerting (bot token is a secret in env: TELEGRAM_BOT_TOKEN, never here) ---

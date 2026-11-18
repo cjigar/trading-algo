@@ -442,3 +442,89 @@ def test_read_timeout_is_still_retried(monkeypatch):
     with pytest.raises(BrokerError):
         KotakClient(get_settings(), neo_client=neo_cls()).positions()
     assert neo_cls.calls == 3
+
+
+# -- REST path: rest.py raises ApiException (NOT a NeoAPIException) ---------------------
+
+
+def _api(status, reason="x"):
+    from neo_api_client import ApiException
+
+    return ApiException(status=status, reason=reason)
+
+
+_WRITE_ERRORS = [
+    pytest.param(lambda: _api(0, "Request timeout reading broker"), id="api-0-timeout"),
+    pytest.param(lambda: _api(500), id="api-500"),
+    pytest.param(lambda: _api(408), id="api-408"),
+    pytest.param(lambda: __import__("neo_api_client").NeoAPIException("zzz"), id="bare-neo"),
+    pytest.param(lambda: RuntimeError("network timeout"), id="bare-runtime"),
+]
+
+
+@pytest.mark.parametrize("method", ["place_order", "modify_order", "cancel_order"])
+@pytest.mark.parametrize("make_exc", _WRITE_ERRORS)
+def test_write_ambiguous_api_exception_attempted_once(monkeypatch, method, make_exc):
+    from algo_trading.broker.base import BrokerError
+
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _s: None)
+    neo_cls = _neo_raising_on(method, make_exc())
+    with pytest.raises(BrokerError):
+        _invoke_write(KotakClient(get_settings(), neo_client=neo_cls()), method)
+    assert neo_cls.calls == 1
+
+
+@pytest.mark.parametrize("method", ["place_order", "modify_order", "cancel_order"])
+def test_write_api_429_is_retried(monkeypatch, method):
+    from algo_trading.broker.base import BrokerError
+
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _s: None)
+    neo_cls = _neo_raising_on(method, _api(429, "Too Many Requests"))
+    with pytest.raises(BrokerError):
+        _invoke_write(KotakClient(get_settings(), neo_client=neo_cls()), method)
+    assert neo_cls.calls == 3
+
+
+@pytest.mark.parametrize(
+    "status,expect",
+    [(401, "auth"), (403, "auth"), (400, "rejected"), (422, "rejected"),
+     (0, "transient"), (408, "transient"), (429, "transient"), (503, "transient")],
+)
+def test_api_exception_classified_on_status_not_message(monkeypatch, status, expect):
+    from algo_trading.broker.base import BrokerError
+
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _s: None)
+    # Message has no legacy fragment, so only the status can classify it.
+    neo_cls = _neo_raising_on("positions", _api(status, "zzz"))
+    with pytest.raises(BrokerError) as ei:
+        KotakClient(get_settings(), neo_client=neo_cls()).positions()
+    err = ei.value
+    if expect == "auth":
+        assert isinstance(err, AuthError) and neo_cls.calls == 1
+    elif expect == "rejected":
+        assert isinstance(err, OrderRejected) and neo_cls.calls == 1
+    else:
+        assert not isinstance(err, (AuthError, OrderRejected)) and neo_cls.calls == 3
+
+
+def test_read_transport_error_with_login_in_url_is_not_auth(monkeypatch):
+    from algo_trading.broker.base import BrokerError
+
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _s: None)
+    exc = _api(0, "ConnectError https://host/login/session/token")
+    neo_cls = _neo_raising_on("positions", exc)
+    with pytest.raises(BrokerError) as ei:
+        KotakClient(get_settings(), neo_client=neo_cls()).positions()
+    assert not isinstance(ei.value, AuthError)
+    assert neo_cls.calls == 3
+
+
+def test_missing_method_is_not_retried():
+    from algo_trading.broker.base import BrokerError
+
+    class _Neo:
+        pass
+
+    with pytest.raises(BrokerError) as ei:
+        KotakClient(get_settings(), neo_client=_Neo())._call("place_order")
+    assert ei.value.retryable is False

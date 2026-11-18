@@ -24,6 +24,9 @@ from typing import Any
 # neo_api_client.TimeoutError shadows the builtin: aliased here, and the builtin is never
 # caught by bare name in this module.
 from neo_api_client import (
+    ApiException as _SdkApiException,
+)
+from neo_api_client import (
     AuthenticationError as _SdkAuthenticationError,
 )
 from neo_api_client import (
@@ -63,8 +66,10 @@ from algo_trading.observability.logging import get_logger
 
 log = get_logger("broker.kotak")
 
-# FALLBACK ONLY. v3 raises typed exceptions (see _classify_typed); these substring checks remain
-# for anything that still surfaces as a bare Exception or inside a response body's errMsg.
+# LAST-RESORT FALLBACK. v3 *defines* typed exceptions (NeoAPIException subtree), but the REST
+# path (rest.py) raises ApiException, which is NOT in that subtree; it is classified on its HTTP
+# status in _classify_exception. These substring checks only see what neither of those caught
+# (bare exceptions, a bare NeoAPIException, a response body's errMsg). Do not delete them.
 _RETRYABLE_FRAGMENTS = ("timeout", "temporarily", "try again", "rate", "busy", "network")
 _AUTH_FRAGMENTS = ("token", "unauthor", "session", "login", "expired")
 
@@ -79,18 +84,37 @@ _SDK_TRANSIENT = (
 _SDK_REJECTED = (_SdkOrderError, _SdkValidationError)
 
 
-def _classify_typed(exc: Exception) -> BrokerError | None:
-    """Map a v3 typed exception to the project's errors, or None if it is not a typed one."""
+def _is_rate_limited(exc: BaseException) -> bool:
+    return isinstance(exc, _SdkRateLimitError) or (
+        isinstance(exc, _SdkApiException) and exc.status == 429
+    )
+
+
+def _classify_exception(exc: Exception, *, retryable: bool) -> BrokerError | None:
+    """Map an SDK exception to the project's errors, or None to use the string fallback.
+
+    ``retryable`` is the call-level verdict (a write is only retryable after a rate limit); it is
+    applied to the transient/config classes. AuthError and OrderRejected are never retried.
+    """
+    if isinstance(exc, _SdkApiException):
+        # What rest.py actually raises. status 0/None = transport failure (timeout, DNS, reset).
+        status = exc.status or 0
+        if status == 429 or 500 <= status < 600 or status in (0, 408):
+            return BrokerError(str(exc), retryable=retryable)
+        if status in (401, 403):
+            return AuthError(str(exc))
+        if 400 <= status < 500:
+            return OrderRejected(str(exc), retryable=False)
+        return None
     if isinstance(exc, _SDK_AUTH):
         return AuthError(str(exc))
     if isinstance(exc, _SDK_REJECTED):
         return OrderRejected(str(exc), retryable=False)
     if isinstance(exc, _SDK_TRANSIENT):
-        return BrokerError(str(exc))  # retryable
+        return BrokerError(str(exc), retryable=retryable)
     if isinstance(exc, _SdkConfigurationError):
-        err = BrokerError(str(exc))
-        err.retryable = False  # type: ignore[attr-defined]
-        return err
+        return BrokerError(str(exc), retryable=False)
+    # Any other NeoAPIException (and bare exceptions) go to the string fallback.
     return None
 
 
@@ -110,7 +134,7 @@ def _should_retry(exc: BaseException) -> bool:
     return (
         isinstance(exc, BrokerError)
         and not isinstance(exc, (AuthError, OrderRejected))
-        and getattr(exc, "retryable", True)
+        and exc.retryable
     )
 
 
@@ -277,34 +301,24 @@ class KotakClient:
         reraise=True,
     )
     def _call(self, method: str, **kwargs: Any) -> Any:
+        # Fail closed: a write may only be retried after a rate limit (see _WRITE_METHODS).
+        read_only = method not in _WRITE_METHODS
         fn = getattr(self._client, method, None)
         if fn is None:
-            raise BrokerError(f"Kotak client has no method '{method}'")
+            raise BrokerError(f"Kotak client has no method '{method}'", retryable=False)
         try:
             return fn(**kwargs)
         except OrderRejected:
             raise  # terminal rejection: do not retry
         except Exception as exc:  # noqa: BLE001 - normalize SDK errors
-            typed = _classify_typed(exc)
-            # Ambiguous on a write (see _WRITE_METHODS): surface, do not retry. Typed
-            # auth/rejection errors keep their own class (already non-retryable).
-            if (
-                typed is not None
-                and method in _WRITE_METHODS
-                and not isinstance(exc, _SdkRateLimitError)
-                and not isinstance(typed, (AuthError, OrderRejected))
-            ):
-                typed.retryable = False  # type: ignore[attr-defined]
+            retryable = read_only or _is_rate_limited(exc)
+            typed = _classify_exception(exc, retryable=retryable)
             if typed is not None:
                 raise typed from exc
-            # Fallback for bare exceptions the SDK still raises.
             msg = str(exc).lower()
             if any(frag in msg for frag in _AUTH_FRAGMENTS):
                 raise AuthError(str(exc)) from exc
-            err = BrokerError(str(exc))  # retried by tenacity unless it is a write
-            if method in _WRITE_METHODS and not isinstance(exc, _SdkRateLimitError):
-                err.retryable = False  # type: ignore[attr-defined]
-            raise err from exc
+            raise BrokerError(str(exc), retryable=retryable) from exc
 
     # -- Response interpretation (adjust here if live shape differs) --------------------
 
