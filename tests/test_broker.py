@@ -153,7 +153,7 @@ def test_normalize_tick_rejects_non_quote_messages():
 def test_feed_stale_detection():
     clk = FakeClock()
     settings = get_settings()
-    fh = FeedHandler(settings, on_tick=lambda t: None, clock=clk.now, sleep=clk.sleep)
+    fh = FeedHandler(settings, on_tick=lambda t: None, clock=clk.now)
     fh.mark_started()
     assert fh.is_stale(now=clk.now()) is False
     assert fh.is_stale(now=settings.stale_feed_seconds + 1) is True

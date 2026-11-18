@@ -29,7 +29,6 @@ from algo_trading.domain.enums import OptionType, Underlying
 from algo_trading.instruments.loader import required_segments
 from algo_trading.instruments.option_resolver import WeeklyOptionResolver
 from algo_trading.instruments.scrip_master import ScripMaster
-from algo_trading.observability.logging import register_secret
 
 PASS, FAIL, WARN, INFO = "✅ PASS", "❌ FAIL", "⚠️  WARN", "  •"
 
@@ -143,54 +142,39 @@ def main() -> int:  # noqa: C901 - a linear diagnostic script
             except Exception as exc:  # noqa: BLE001
                 print(f"{WARN} resolve {u.value}: {exc}")
 
-    # --- 4. Live index feed: raw shapes + normalized ticks ---
-    _h("4. Live market-data feed  (index quotes; ~8s sample)")
-    print(f"{INFO} (needs market hours for ticks; routing/keys are validated regardless)")
+    # --- 4. Live index feed: typed messages -> normalized ticks ---
+    _h("4. Live market-data feed  (index quotes; ~15s sample)")
+    print(f"{INFO} (needs market hours for ticks; wiring and staleness are validated regardless)")
+    print(f"{INFO} the SDK's connect can take up to ~a minute, so 0 ticks here is inconclusive")
     from algo_trading.broker.live_feed import LiveFeedCoordinator
 
     ticks: list = []
     order_events: list = []
-    raw_samples: list = []
 
     coordinator = LiveFeedCoordinator(
         settings, neo, on_tick=ticks.append, on_order_event=order_events.append
     )
     subscribed = coordinator.start()
     print(f"{INFO} subscribed index feeds for: {[u.value for u in subscribed]}")
+    time.sleep(15)
 
-    # sniff a few raw messages to reveal the real shape (forwarding to the real dispatcher)
-    dispatch = neo.on_message
-
-    def _sniff(message: Any) -> None:
-        recs = message if isinstance(message, list) else [message]
-        for r in recs:
-            if isinstance(r, dict) and len(raw_samples) < 4:
-                raw_samples.append(r)
-        dispatch(message)
-
-    neo.on_message = _sniff
-    time.sleep(8)
-
-    for i, raw in enumerate(raw_samples):
-        print(f"{INFO} raw msg[{i}] keys={list(raw.keys())}")
-        print(f"       sample={_sample(raw)}")
+    for i, tick in enumerate(ticks[:4]):
+        print(f"{INFO} tick[{i}] token={tick.instrument_token} seg={tick.exchange_segment.value} "
+              f"ltp={tick.ltp} is_index={tick.is_index} oi={tick.oi} volume={tick.volume}")
     print(f"{'✅' if ticks else '⚠️ '} normalized ticks received: {len(ticks)}"
-          + (f" (e.g. token={ticks[0].instrument_token} ltp={ticks[0].ltp})" if ticks else
-             " — 0 (market closed, wrong index token, or routing mismatch)"))
+          + ("" if ticks else " — 0 (market closed, still connecting, or a wrong index token)"))
+    print(f"{INFO} feed reports stale: {coordinator.is_stale()}"
+          " (the only health signal; False off-hours by design)")
     if order_events:
         print(f"{INFO} order-feed events received: {len(order_events)}")
+    coordinator.stop()
 
     # --- Summary ---
     _h("Summary")
     for k, v in results.items():
         print(f"  {v}  {k}")
-    print("\nNo orders were placed. If ticks=0 during market hours, check the index tokens and the")
-    print("is_order_message()/normalize_tick() keys against the raw msg samples above.")
-    # register any tokens seen so a subsequent log line can't leak them
-    for raw in raw_samples:
-        for v in raw.values():
-            if isinstance(v, str) and len(v) > 12:
-                register_secret(v)
+    print("\nNo orders were placed. If ticks=0 during market hours, check the index tokens and")
+    print("that the feed messages are the typed v3 models normalize_tick() accepts.")
     return 0
 
 

@@ -1,22 +1,24 @@
-"""Live quote/LTP websocket feed handler.
+"""Quote-message normalisation and the feed heartbeat.
 
-Wraps the Kotak Neo quote websocket: subscribes to instrument tokens, normalizes raw
-messages into :class:`Tick`, tracks a heartbeat for stale-feed detection, and reconnects
-with exponential backoff, resubscribing all active tokens on reconnect (the SDK's own
-reconnect is unreliable).
+:func:`normalize_tick` converts a typed v3 feed model into a :class:`Tick`.
+:class:`FeedHandler` publishes those ticks and tracks when the last one arrived, which is the
+only evidence this system has that the feed is alive.
 
-The raw-message normalization and stale detection are pure and unit-testable; the websocket
-wiring is thin glue around them.
+Everything to do with the socket itself lives elsewhere: the websocket is async and is bridged
+by :class:`~algo_trading.broker.sfeed_thread.SFeedThread`, and subscriptions, restart policy and
+the market-hours gate belong to :class:`~algo_trading.broker.live_feed.LiveFeedCoordinator`. The
+hand-rolled reconnect-with-backoff and ``_resubscribe_all`` that used to live here are gone: the
+v3 SDK reconnects a dropped socket itself (``reconnect_delay`` x ``max_reconnect_attempts``) and
+only tells us once it has given up, at which point a resubscribe against the dead socket would
+have been meaningless anyway.
 """
 
 from __future__ import annotations
 
-import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any
 
 from neo_api_client import SFeedIndex, SFeedScrip, SFeedScripLite
 
@@ -85,132 +87,41 @@ def _positive_price(value: object) -> Decimal | None:
 
 
 class FeedHandler:
+    """Publishes ticks from feed messages and remembers when the last one arrived.
+
+    Thread affinity: ``handle_message`` runs on the bridge thread, ``is_stale`` on the trading
+    loop. The only shared state is ``_last_tick_at``, a single float write/read, so it needs no
+    lock — a reader either sees the old timestamp or the new one, and both are valid answers.
+    """
+
     def __init__(
         self,
         settings,
         on_tick: TickCallback,
         *,
-        clock: Callable[[], float] = time.monotonic,
-        sleep: Callable[[float], None] = time.sleep,
-        reconnect_allowed: Callable[[], bool] = lambda: True,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._settings = settings
         self._on_tick = on_tick
-        self._clock = clock
-        self._sleep = sleep
-        # Policy predicate (injected): may we reconnect right now? Gated to market hours by the
-        # coordinator so an idle socket dropped off-hours is not chased with leaky reconnects
-        # (each attempt orphans a socket+thread in the SDK). Default True keeps tests/behaviour
-        # unchanged where no policy is supplied.
-        self._reconnect_allowed = reconnect_allowed
-        self._neo: Any | None = None
-        self._subscriptions: dict[str, dict] = {}  # token -> {instrument_token, exchange_segment}
+        # Resolved here, not as a default argument: a default would capture ``time.monotonic``
+        # at import and so ignore a clock a test has installed (freezegun patches the attribute).
+        self._clock = clock if clock is not None else time.monotonic
         self._last_tick_at: float | None = None
-        self._lock = threading.RLock()
-        self._max_backoff = 30.0
-        self._reconnecting = False
 
-    def bind(self, neo_client: Any) -> None:
-        self._neo = neo_client
-        self._wire_callbacks()
+    def handle_message(self, message: object) -> None:
+        """Normalise one feed message and publish it.
 
-    def _wire_callbacks(self) -> None:
-        if self._neo is None:
-            return
-        self._neo.on_message = self._handle_message
-        self._neo.on_error = self._handle_error
-        self._neo.on_close = self._handle_close
-        self._neo.on_open = lambda *_: log.info("quote_ws_open")
-
-    # -- Subscription ------------------------------------------------------------------
-
-    def subscribe(self, tokens: list[dict], is_index: bool = False) -> None:
-        """Subscribe to instrument tokens (list of {instrument_token, exchange_segment})."""
-        with self._lock:
-            for t in tokens:
-                self._subscriptions[str(t["instrument_token"])] = t
-        if self._neo is not None:
-            self._neo.subscribe(instrument_tokens=tokens, isIndex=is_index, isDepth=False)
-            log.info("quote_ws_subscribe", count=len(tokens), is_index=is_index)
-
-    def _resubscribe_all(self) -> None:
-        with self._lock:
-            tokens = list(self._subscriptions.values())
-        if tokens and self._neo is not None:
-            self._neo.subscribe(instrument_tokens=tokens, isIndex=False, isDepth=False)
-            log.info("quote_ws_resubscribe", count=len(tokens))
-
-    # -- Message handling --------------------------------------------------------------
-
-    def _handle_message(self, message: Any) -> None:
-        records = message if isinstance(message, list) else [message]
-        for raw in records:
-            if isinstance(raw, dict):
-                self.handle_raw(raw)
-
-    def handle_raw(self, raw: dict) -> None:
-        """Normalize a single raw quote record into a Tick and publish it."""
-        tick = normalize_tick(raw)
-        if tick is not None:
-            self._last_tick_at = self._clock()
-            try:
-                self._on_tick(tick)
-            except Exception:  # noqa: BLE001 - never let a consumer error kill the feed
-                log.exception("tick_consumer_error")
-
-    def _handle_error(self, error: Any) -> None:
-        log.warning("quote_ws_error", error=str(error))
-        self.reconnect()
-
-    def _handle_close(self, *args: Any) -> None:
-        log.warning("quote_ws_closed")
-        self.reconnect()
-
-    # -- Reconnect / heartbeat ---------------------------------------------------------
-
-    def reconnect(self, max_attempts: int = 6) -> bool:
-        """Reconnect with exponential backoff and resubscribe. Returns True on success.
-
-        Guarded against re-entry. On an abrupt connection loss the SDK's ``subscribe()``
-        stands up a fresh websocket; if that attempt fails it fires ``on_error`` *from
-        inside this call*, which lands back here. Without the guard each level fans out
-        into ``max_attempts`` more levels (6, 36, 216, ...), and since every attempt leaks
-        the socket and thread of the connection it just failed to establish, the process
-        exhausts its FD limit within minutes. Observed in production: 14,306 threads and
-        1024/1024 FDs, which wedges the feed permanently while the process still looks
-        healthy to Docker.
+        Only a published tick refreshes the heartbeat: a market-status frame or a zero-priced
+        quote is not evidence that prices are flowing.
         """
-        # Off-hours: leave a dropped socket dead rather than reconnecting. The broker closes idle
-        # sockets after hours; chasing them leaks a socket+thread per attempt (subscribe() stands up
-        # a fresh websocket without closing the old), which over a weekend exhausts threads/FDs and
-        # wedges the loop. The next trading day starts fresh via the pre-market re-login.
-        if not self._reconnect_allowed():
-            log.info("quote_ws_reconnect_skipped_off_hours")
-            return False
-        with self._lock:
-            if self._reconnecting:
-                # A reconnect is already walking its attempts; this call arrived via an
-                # on_error fired by that reconnect's own subscribe(). Let the outer loop
-                # own the retries.
-                log.debug("quote_ws_reconnect_reentered")
-                return False
-            self._reconnecting = True
-
+        tick = normalize_tick(message)
+        if tick is None:
+            return
+        self._last_tick_at = self._clock()
         try:
-            backoff = 1.0
-            for attempt in range(1, max_attempts + 1):
-                try:
-                    self._resubscribe_all()
-                    log.info("quote_ws_reconnected", attempt=attempt)
-                    return True
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("quote_ws_reconnect_failed", attempt=attempt, error=str(exc))
-                    self._sleep(min(backoff, self._max_backoff))
-                    backoff *= 2
-            return False
-        finally:
-            with self._lock:
-                self._reconnecting = False
+            self._on_tick(tick)
+        except Exception:  # noqa: BLE001 - never let a consumer error kill the feed
+            log.exception("tick_consumer_error")
 
     def is_stale(self, now: float | None = None) -> bool:
         """True if no tick has arrived within the configured stale-feed window."""
@@ -220,4 +131,5 @@ class FeedHandler:
         return (now - self._last_tick_at) > self._settings.stale_feed_seconds
 
     def mark_started(self) -> None:
+        """Start the heartbeat clock, so silence from here on counts as staleness."""
         self._last_tick_at = self._clock()

@@ -155,6 +155,16 @@ class SFeedThread:
         run = self._current
         return run is not None and run.live()
 
+    def is_connected(self) -> bool:
+        """True once the current run's ``connect()`` has succeeded and before it is torn down.
+
+        NOT a health signal -- an open socket that has stopped yielding reports True forever,
+        which is the outage this migration exists to fix. It answers only "has the connect
+        window closed", so a consumer can tell "still dialling" from "connected and silent".
+        """
+        run = self._current
+        return run is not None and run.live() and run.ws is not None
+
     def submit(self, coro_factory: Callable[[], Coroutine[Any, Any, Any]]) -> None:
         """Fire-and-forget: run ``coro_factory()`` on the bridge loop. Errors go to ``on_error``.
 

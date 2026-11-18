@@ -16,7 +16,6 @@ from typing import Any
 from algo_trading.config.secrets import load_secrets
 from algo_trading.config.settings import get_settings
 from algo_trading.instruments.scrip_master import ScripMaster
-from algo_trading.observability.logging import register_secret
 
 
 def find_oi(obj: Any, path: str = "") -> list[str]:
@@ -111,59 +110,48 @@ def main() -> int:  # noqa: C901
             print(f"    ✅ OI present via quotes(): {oi}")
             break
 
-    # --- 2) websocket ---
+    # --- 2) websocket (v3 SFeed, drained through the sync bridge) ---
     print("\n=== websocket (subscribe ~10s) ===")
-    raw: list[dict] = []
+    from algo_trading.broker.market_data import normalize_tick
+    from algo_trading.broker.sfeed_thread import SFeedThread
 
-    def on_msg(message: Any) -> None:
-        recs = message if isinstance(message, list) else [message]
-        for r in recs:
-            if isinstance(r, dict) and len(raw) < 6:
-                raw.append(r)
-
-    neo.on_message = on_msg
-    neo.on_error = lambda e: print(f"  ws error: {e}")
-    neo.on_open = lambda *_a: print("  ws open")
+    messages: list = []
+    # subscribe_scrips, never subscribe_scrips_lite: the lite model carries no open_interest,
+    # which is the whole question this probe exists to answer.
+    bridge = SFeedThread(
+        ws_factory=neo.create_websocket,
+        on_message=messages.append,
+        on_error=lambda e: print(f"  ws error: {e}"),
+    )
+    bridge.start()
     try:
-        neo.subscribe(instrument_tokens=tokens, isIndex=False, isDepth=False)
+        bridge.subscribe(
+            [(i.exchange_segment.value, i.instrument_token) for i in probe], "scrips"
+        )
     except Exception as exc:  # noqa: BLE001
         print(f"  subscribe error: {exc}")
-    time.sleep(8)
+    time.sleep(10)
+    bridge.stop()
 
     socket_has_oi = False
-    if not raw:
+    if not messages:
         print("  no ticks received (market likely closed — retry during 09:15–15:30 IST)")
-    from algo_trading.broker.live_feed import _unwrap
-    from algo_trading.broker.market_data import normalize_tick
-
-    for i, msg in enumerate(raw):
-        _, records = _unwrap(msg)
-        for rec in records[:2]:
-            if not isinstance(rec, dict):
-                continue
-            oi = find_oi(rec)
-            print(f"  record[{i}] keys={list(rec.keys())}")
-            tick = normalize_tick(rec)
-            if tick is not None:
-                print(f"    normalize_tick -> token={tick.instrument_token} ltp={tick.ltp} "
-                      f"oi={tick.oi} volume={tick.volume}")
-                if tick.oi is not None:
-                    socket_has_oi = True
-            else:
-                print("    ⚠️ normalize_tick returned None (missing token/ltp key?)")
-            if oi and not socket_has_oi:
-                socket_has_oi = True
-                print(f"    OI keys present: {oi}")
+    for i, msg in enumerate(messages[:6]):
+        print(f"  message[{i}] type={type(msg).__name__}")
+        tick = normalize_tick(msg)
+        if tick is None:
+            print("    ⚠️ not a usable quote (market status, or no positive last_traded_price)")
+            continue
+        print(f"    normalize_tick -> token={tick.instrument_token} ltp={tick.ltp} "
+              f"oi={tick.oi} volume={tick.volume}")
+        if tick.oi is not None:
+            socket_has_oi = True
 
     # --- verdict ---
     print("\n=== VERDICT ===")
     print(f"OI via quotes() REST : {'YES' if quotes_has_oi else 'no/undetermined'}")
     print(f"OI via websocket     : {'YES' if socket_has_oi else 'no/undetermined (market closed?)'}")
     print("Use this to decide socket-stream vs quotes()-poll for OI in OptionChainManager.")
-    for r in raw:  # redact any long values before exit
-        for v in r.values():
-            if isinstance(v, str) and len(v) > 12:
-                register_secret(v)
     return 0
 
 
@@ -173,4 +161,4 @@ if __name__ == "__main__":
 
     code = main()
     sys.stdout.flush()
-    os._exit(code)  # force exit: the SDK's websocket thread is non-daemon and blocks a clean exit
+    os._exit(code)  # force exit: the SDK can leave non-daemon threads behind on a clean exit

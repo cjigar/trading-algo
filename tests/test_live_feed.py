@@ -1,17 +1,22 @@
-"""Live feed wiring: message routing (quote vs order), subscriptions, and end-to-end flow.
+"""Live feed wiring: the v3 SFeed bridge, subscriptions, restart policy and staleness.
 
-Uses a fake NeoAPI so no network/SDK is required. The fake mimics the SDK contract: settable
-on_message/on_error/on_close callbacks, subscribe(instrument_tokens, isIndex, isDepth), and
-subscribe_to_orderfeed().
+Uses a fake async websocket handed out by a fake NeoAPI (``tests/fake_sfeed.py``), driven by the
+REAL ``SFeedThread`` — so these cover the actual coordinator/bridge seam, including the connect
+window and the bridge's loud refusals. No network, no SDK session.
+
+Clocks: tests that need the market-hours gate freeze the clock; tests that need the bridge to
+make progress must not freeze it *and* also wait on a frozen clock, so they drive the gate
+through the injected ``feed_window`` predicate instead (``wait_for`` counts iterations, not
+seconds, for the same reason).
 """
 
 from __future__ import annotations
 
-import contextlib
 from datetime import datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+import pytest
 from freezegun import freeze_time
 
 from algo_trading.broker.live_feed import LiveFeedCoordinator
@@ -21,7 +26,6 @@ from algo_trading.core.orchestrator import Orchestrator
 from algo_trading.domain.enums import (
     ExchangeSegment,
     OptionType,
-    OrderState,
     TradingMode,
     Underlying,
 )
@@ -30,38 +34,60 @@ from algo_trading.execution.paper_broker import PaperBroker
 from algo_trading.instruments.scrip_master import ScripMaster
 from algo_trading.persistence.repositories import Repository
 from algo_trading.strategy.vwap_breakout import VwapBreakoutStrategy
+from tests.fake_sfeed import (
+    FakeFeedWs,
+    FakeNeoV3,
+    LegacyOrderFeedNeo,
+    index,
+    lite,
+    scrip,
+    wait_for,
+)
 
 IST = ZoneInfo("Asia/Kolkata")
 UTC = ZoneInfo("UTC")
 
-
-class FakeNeo:
-    def __init__(self):
-        self.on_message = None
-        self.on_error = None
-        self.on_close = None
-        self.on_open = None
-        self.subscriptions = []  # list of (tokens tuple, is_index)
-        self.orderfeed = False
-
-    def subscribe(self, instrument_tokens, isIndex=False, isDepth=False):
-        self.subscriptions.append(
-            (tuple(t["instrument_token"] for t in instrument_tokens), isIndex)
-        )
-
-    def subscribe_to_orderfeed(self):
-        self.orderfeed = True
+NIFTY_TOKEN = "256265"
+# A weekday inside the feed window (10:30 IST on a Wednesday) and a weekend, in UTC.
+IN_HOURS = "2026-11-18 05:00:00"
+OFF_HOURS = "2026-11-21 05:00:00"
 
 
 def _settings(**overrides):
     s = get_settings(reload=True)
     object.__setattr__(s, "strategy", "vwap_breakout")  # this test drives the candle pipeline
     object.__setattr__(s, "underlyings", [Underlying.NIFTY])
-    object.__setattr__(s, "nifty_index_token", "256265")
+    object.__setattr__(s, "nifty_index_token", NIFTY_TOKEN)
     object.__setattr__(s, "sensex_index_token", "")
     for k, v in overrides.items():
         object.__setattr__(s, k, v)
     return s
+
+
+@pytest.fixture
+def coordinator():
+    """Build coordinators and tear their bridge threads down afterwards.
+
+    Returns ``(coord, ticks, events)``. ``feed_window`` defaults to open: the real predicate is
+    covered by its own frozen-clock tests, and these must not depend on the wall clock.
+    """
+    made: list[tuple[LiveFeedCoordinator, FakeNeoV3]] = []
+
+    def make(neo, *, feed_window=lambda: True, **overrides):
+        ticks: list = []
+        events: list = []
+        coord = LiveFeedCoordinator(
+            _settings(**overrides), neo,
+            on_tick=ticks.append, on_order_event=events.append, feed_window=feed_window,
+        )
+        made.append((coord, neo))
+        return coord, ticks, events
+
+    yield make
+    for coord, neo in made:
+        for ws in neo.sockets:
+            ws.release_connect()  # never leave a bridge thread parked in connect()
+        coord.stop()
 
 
 # -- is_order_message ------------------------------------------------------------------
@@ -73,50 +99,318 @@ def test_is_order_message_detects_order_vs_quote():
     assert is_order_message({"instrument_token": "256265", "ltp": "23050"}) is False
 
 
-# -- Coordinator subscriptions & routing ----------------------------------------------
+# -- start(): subscriptions ------------------------------------------------------------
 
 
-def test_coordinator_subscribes_index_and_orderfeed():
-    neo = FakeNeo()
-    coord = LiveFeedCoordinator(_settings(), neo, on_tick=lambda t: None, on_order_event=lambda e: None)
-    coord.start()
+def test_start_subscribes_index_feeds_and_the_order_feed(coordinator):
+    neo = FakeNeoV3()
+    coord, _ticks, _events = coordinator(neo)
+
+    assert coord.start() == [Underlying.NIFTY]
+
+    ws = neo.sockets[0]
+    assert wait_for(lambda: ws.subscribed.get(NIFTY_TOKEN) == "subscribe_index")
     assert neo.orderfeed is True
-    # index subscription present with isIndex=True and the configured token
-    assert any(isidx and "256265" in toks for toks, isidx in neo.subscriptions)
 
 
-def test_coordinator_skips_missing_index_token():
-    neo = FakeNeo()
-    coord = LiveFeedCoordinator(
-        _settings(nifty_index_token=""), neo, on_tick=lambda t: None, on_order_event=lambda e: None
-    )
+def test_start_skips_a_missing_index_token(coordinator):
+    neo = FakeNeoV3()
+    coord, _ticks, _events = coordinator(neo, nifty_index_token="")
+
+    assert coord.start() == []
+
+    ws = neo.sockets[0]
+    assert wait_for(lambda: ws.connected)
+    assert ws.calls == []  # nothing to subscribe
+    assert neo.orderfeed is True  # the order feed is still attempted
+
+
+def test_start_survives_a_broker_whose_legacy_order_feed_is_gone(coordinator):
+    """v3 removed the callback order feed: ``subscribe_to_orderfeed()`` RAISES. That must not
+    take the market-data feed down with it — losing candles is what this migration exists to
+    fix."""
+    neo = LegacyOrderFeedNeo()
+    coord, _ticks, _events = coordinator(neo)
+
+    assert coord.start() == [Underlying.NIFTY]
+
+    ws = neo.sockets[0]
+    assert wait_for(lambda: ws.subscribed.get(NIFTY_TOKEN) == "subscribe_index")
+
+
+def test_subscribe_option_uses_full_scrips_so_open_interest_survives(coordinator):
+    """``subscribe_scrips_lite`` carries 13 fields and NO ``open_interest``; the OI-selling
+    strategy trades on OI, so an option must never be subscribed lite."""
+    neo = FakeNeoV3()
+    coord, _ticks, _events = coordinator(neo)
     coord.start()
-    assert neo.orderfeed is True  # order feed still subscribed
-    assert all(not isidx for _toks, isidx in neo.subscriptions)  # no index sub
 
-
-def test_coordinator_routes_quote_and_order_messages():
-    neo = FakeNeo()
-    ticks, events = [], []
-    coord = LiveFeedCoordinator(_settings(), neo, on_tick=ticks.append, on_order_event=events.append)
-    coord.start()
-
-    neo.on_message({"instrument_token": "256265", "ltp": "23050.5", "exchange_segment": "nse_cm"})
-    neo.on_message(
-        {"tag": "alg1", "ordSt": "complete", "fldQty": "75", "qty": "75", "avgPrc": "100", "nOrdNo": "B1"}
-    )
-
-    assert len(ticks) == 1 and ticks[0].ltp == Decimal("23050.5")
-    assert len(events) == 1 and events[0].state is OrderState.FILLED
-    assert events[0].client_tag == "alg1"
-
-
-def test_coordinator_subscribe_option():
-    neo = FakeNeo()
-    coord = LiveFeedCoordinator(_settings(), neo, on_tick=lambda t: None, on_order_event=lambda e: None)
-    coord.start()
     coord.subscribe_option("11536", ExchangeSegment.NSE_FO)
-    assert any("11536" in toks and not isidx for toks, isidx in neo.subscriptions)
+
+    ws = neo.sockets[0]
+    assert wait_for(lambda: "11536" in ws.subscribed)
+    assert ws.subscribed["11536"] == "subscribe_scrips"
+
+
+def test_subscribe_option_is_idempotent(coordinator):
+    neo = FakeNeoV3()
+    coord, _ticks, _events = coordinator(neo)
+    coord.start()
+    ws = neo.sockets[0]
+
+    coord.subscribe_option("11536", ExchangeSegment.NSE_FO)
+    assert wait_for(lambda: "11536" in ws.subscribed)
+    coord.subscribe_option("11536", ExchangeSegment.NSE_FO)
+    coord.subscribe_option("11536", ExchangeSegment.NSE_FO)
+
+    assert wait_for(lambda: True, timeout=0.1)  # let any extra call land before counting
+    assert [tokens for _m, tokens in ws.calls].count(["11536"]) == 1
+
+
+# -- Dispatch: typed v3 messages -> ticks ----------------------------------------------
+
+
+def test_quotes_from_the_socket_become_ticks_with_oi(coordinator):
+    neo = FakeNeoV3()
+    coord, ticks, _events = coordinator(neo)
+    coord.start()
+    ws = neo.sockets[0]
+    assert wait_for(lambda: ws.connected)
+
+    ws.push(scrip("44612", ltp=597.30, oi=467870, volume=298740))
+
+    assert wait_for(lambda: len(ticks) == 1)
+    assert ticks[0].instrument_token == "44612"
+    assert ticks[0].ltp == Decimal("597.3")
+    assert ticks[0].oi == 467870
+    assert ticks[0].volume == 298740
+    assert ticks[0].is_index is False
+
+
+def test_index_quotes_are_flagged_is_index(coordinator):
+    """``subscribe_index`` was observed delivering ``SFeedScripLite``, so the flag follows the
+    message (cash segment / index model), never the subscribe call."""
+    neo = FakeNeoV3()
+    coord, ticks, _events = coordinator(neo)
+    coord.start()
+    ws = neo.sockets[0]
+    assert wait_for(lambda: ws.connected)
+
+    ws.push(lite(NIFTY_TOKEN, segment="nse_cm", ltp=23050.5), index("1", segment="bse_cm"))
+
+    assert wait_for(lambda: len(ticks) == 2)
+    assert [t.is_index for t in ticks] == [True, True]
+    assert ticks[0].ltp == Decimal("23050.5")
+
+
+def test_a_non_quote_message_publishes_no_tick(coordinator):
+    from neo_api_client import SFeedMarketStatus
+
+    neo = FakeNeoV3()
+    coord, ticks, _events = coordinator(neo)
+    coord.start()
+    ws = neo.sockets[0]
+    assert wait_for(lambda: ws.connected)
+
+    ws.push(SFeedMarketStatus(exchange_segment="nse_fo", status_code=1, status="x"))
+    ws.push(scrip("44612"))
+
+    assert wait_for(lambda: len(ticks) == 1)
+    assert ticks[0].instrument_token == "44612"
+
+
+# -- Restart policy --------------------------------------------------------------------
+
+
+def test_reconnect_resubscribes_every_token_including_the_option_chain(coordinator):
+    """Review focus 5: a reconnect that silently drops subscriptions looks exactly like a quiet
+    market. All ~170 option tokens plus the index must land on the NEW socket."""
+    neo = FakeNeoV3()
+    coord, _ticks, _events = coordinator(neo)
+    coord.start()
+    first = neo.sockets[0]
+    assert wait_for(lambda: first.connected)
+
+    options = [str(40000 + i) for i in range(170)]
+    for token in options:
+        coord.subscribe_option(token, ExchangeSegment.NSE_FO)
+    assert wait_for(lambda: len(first.subscribed) == 171)
+
+    assert coord.reconnect() is True
+
+    second = neo.sockets[1]
+    assert wait_for(lambda: len(second.subscribed) == 171), (
+        f"only {len(second.subscribed)}/171 tokens resubscribed on the new socket"
+    )
+    assert second.subscribed[NIFTY_TOKEN] == "subscribe_index"
+    assert all(second.subscribed[t] == "subscribe_scrips" for t in options)
+
+
+def test_reconnect_resubscribes_the_order_feed(coordinator):
+    neo = FakeNeoV3()
+    coord, _ticks, _events = coordinator(neo)
+    coord.start()
+    assert wait_for(lambda: neo.sockets[0].connected)
+    neo.orderfeed = False  # simulate the socket going away
+
+    assert coord.reconnect() is True
+    assert neo.orderfeed is True
+
+
+def test_reconnect_is_refused_off_hours(coordinator):
+    """Off-hours a dropped socket is left dead rather than chased: each reconnect costs a feed
+    session, and the next trading day starts fresh via the pre-market re-login."""
+    neo = FakeNeoV3()
+    coord, _ticks, _events = coordinator(neo, feed_window=lambda: False)
+    coord.start()
+
+    assert coord.reconnect() is False
+    assert neo.create_calls == 1  # no second socket was ever opened
+
+
+def test_reconnect_waits_out_the_connect_window_instead_of_tearing_it_down(coordinator):
+    """The SDK's connect can take about a minute. Tearing a connecting bridge down every
+    cooldown would mean it never connects — a feed that is always "recovering" and never live."""
+    neo = FakeNeoV3(FakeFeedWs(hold_connect=True))
+    coord, _ticks, _events = coordinator(neo)
+    coord.start()
+    held = neo.sockets[0]
+    assert held.connecting.wait(3)
+
+    assert coord.reconnect() is False  # still inside the connect window
+    assert neo.create_calls == 1
+
+    coord._connect_grace_seconds = 0.0  # the window has now been given long enough
+    assert coord.reconnect() is True
+    assert neo.create_calls == 2
+
+
+def test_reconnect_revives_a_bridge_that_died_connecting(coordinator):
+    """A failed connect ends the bridge thread. start() must not raise, and the next reconnect
+    must bring the feed back WITH its subscriptions."""
+    neo = FakeNeoV3(FakeFeedWs(connect_error=ConnectionError("auth failed")))
+    coord, _ticks, _events = coordinator(neo)
+
+    coord.start()  # must not raise even though the bridge dies under it
+    assert wait_for(lambda: not coord._bridge.is_running())
+
+    assert coord.reconnect() is True
+    second = neo.sockets[1]
+    assert wait_for(lambda: second.subscribed.get(NIFTY_TOKEN) == "subscribe_index")
+
+
+def test_restart_while_a_subscribe_is_in_flight_leaves_the_new_run_subscribed(
+    coordinator, monkeypatch
+):
+    """The bridge refuses a subscription that spans a restart, LOUDLY — after which the new run
+    is alive, is_running() is True and nobody is subscribed. The coordinator owes the
+    resubscribe. This is the only place the original silent-feed failure can still reach
+    production."""
+    monkeypatch.setattr("algo_trading.broker.sfeed_thread._JOIN_TIMEOUT_S", 0.2)
+    held, fresh = FakeFeedWs(hold_connect=True), FakeFeedWs()
+    neo = FakeNeoV3(held, fresh)
+    coord, _ticks, _events = coordinator(neo)
+    coord._connect_grace_seconds = 0.0  # do not defer: this test is about the restart itself
+
+    coord.start()  # index subscribe parks on the held connect
+    assert held.connecting.wait(3)
+    coord.subscribe_option("11536", ExchangeSegment.NSE_FO)  # parks too
+    assert held.calls == []
+
+    assert coord.reconnect() is True
+    held.release_connect()  # the departing run wakes up and is refused by the bridge
+
+    assert wait_for(lambda: len(fresh.subscribed) == 2), (
+        f"the new generation is unsubscribed: {fresh.subscribed}"
+    )
+    assert fresh.subscribed[NIFTY_TOKEN] == "subscribe_index"
+    assert fresh.subscribed["11536"] == "subscribe_scrips"
+    assert held.calls == [], "the subscription landed on the departing run's socket"
+
+
+def test_a_late_error_from_a_departing_run_does_not_restart_the_feed(coordinator):
+    """``on_error`` carries no generation identity and the refusal path makes late errors from a
+    departing run MORE likely. Driving stop();start() from it would kill the healthy new run."""
+    neo = FakeNeoV3()
+    coord, _ticks, _events = coordinator(neo)
+    coord.start()
+    assert wait_for(lambda: neo.sockets[0].connected)
+    assert coord.reconnect() is True
+    current = neo.sockets[1]
+    assert wait_for(lambda: current.connected)
+
+    # Exactly what the bridge reports after refusing a subscription across a restart.
+    coord._on_error(RuntimeError("sfeed bridge stopped or restarted; subscription not applied"))
+    coord._on_error(RuntimeError("sfeed feed ended (iterator exhausted)"))
+
+    assert neo.create_calls == 2, "an advisory error was escalated into a restart"
+    assert coord._bridge.is_running() is True
+    assert current.closed is False
+
+
+# -- Health: staleness, never "the bridge is running" ----------------------------------
+
+
+def test_feed_window_predicate_follows_market_hours():
+    """The default gate, with the clock frozen — the two tests this replaces only passed when
+    the suite happened to run during market hours."""
+    with freeze_time(IN_HOURS):
+        coord = LiveFeedCoordinator(
+            _settings(), FakeNeoV3(), on_tick=lambda t: None, on_order_event=lambda e: None
+        )
+        assert coord._feed_window_open() is True
+    with freeze_time(OFF_HOURS):
+        coord = LiveFeedCoordinator(
+            _settings(), FakeNeoV3(), on_tick=lambda t: None, on_order_event=lambda e: None
+        )
+        assert coord._feed_window_open() is False
+
+
+def test_staleness_is_reported_in_hours_and_silent_off_hours():
+    """Review focus 2. In hours, silence is an outage and must be loud. Off-hours it is normal —
+    and the spike proved messages can still arrive then, so "ticks flowing" is not health."""
+    def _coord(settings):
+        return LiveFeedCoordinator(
+            settings, FakeNeoV3(), on_tick=lambda t: None, on_order_event=lambda e: None
+        )
+
+    with freeze_time(IN_HOURS) as clock:
+        coord = _coord(_settings(stale_feed_seconds=15))
+        coord._feed.mark_started()  # what start() does once the bridge is up
+        assert coord.is_stale() is False
+        clock.tick(60)
+        assert coord.is_stale() is True
+
+    with freeze_time(OFF_HOURS) as clock:
+        coord = _coord(_settings(stale_feed_seconds=15))
+        coord._feed.mark_started()
+        clock.tick(60)
+        assert coord.is_stale() is False
+
+
+def test_health_comes_from_is_stale_not_from_a_running_bridge(coordinator):
+    """``is_running()`` is True for the whole connect window (up to about a minute) with zero
+    ticks and no error. Reading it as "feed up" is the 2026-09-15 outage."""
+    neo = FakeNeoV3(FakeFeedWs(hold_connect=True))
+    coord, ticks, _events = coordinator(neo, stale_feed_seconds=0)
+    coord.start()
+    assert neo.sockets[0].connecting.wait(3)
+
+    assert coord._bridge.is_running() is True  # "connecting or delivering"
+    assert ticks == []
+    assert wait_for(coord.is_stale), "a connecting-but-silent feed reported healthy"
+
+
+def test_a_tick_clears_staleness(coordinator):
+    neo = FakeNeoV3()
+    coord, ticks, _events = coordinator(neo, stale_feed_seconds=600)
+    coord.start()
+    ws = neo.sockets[0]
+    assert wait_for(lambda: ws.connected)
+
+    ws.push(scrip("44612"))
+    assert wait_for(lambda: len(ticks) == 1)
+    assert coord.is_stale() is False
 
 
 # -- End-to-end: live ticks drive the orchestrator pipeline ----------------------------
@@ -143,7 +437,7 @@ def test_live_feed_drives_orchestrator_pipeline(engine):
     sm = _nifty_chain(date(2025, 1, 30), [str(s) for s in range(22800, 23400, 50)])
     settings = _settings()
     object.__setattr__(settings, "mode", TradingMode.PAPER)
-    neo = FakeNeo()
+    neo = FakeNeoV3()
     # paper broker + a fake authenticated client so attach_live_feeds wires the coordinator
     orch = Orchestrator(
         settings, scrip_master=sm, broker=PaperBroker(), neo_client=neo,
@@ -151,177 +445,61 @@ def test_live_feed_drives_orchestrator_pipeline(engine):
     )
     orch.start_session()
     assert orch.attach_live_feeds() is True
+    try:
+        ws = neo.sockets[0]
+        assert wait_for(lambda: ws.connected)
 
-    # 1) A quote pushed through the SDK's on_message reaches the orchestrator (coordinator path).
-    neo.on_message({"instrument_token": "256265", "ltp": "23000", "exchange_segment": "nse_cm"})
-    assert orch._ltp.get("256265") == Decimal("23000")
+        # 1) A quote delivered by the socket reaches the orchestrator through the bridge.
+        ws.push(lite(NIFTY_TOKEN, segment="nse_cm", ltp=23000.0))
+        assert wait_for(lambda: orch._ltp.get(NIFTY_TOKEN) == Decimal("23000"))
 
-    # 2) Drive a bullish breakout with timestamped index ticks (deterministic candle boundaries);
-    #    the SDK stamps arrival time in reality, but the pipeline logic is identical. Use the
-    #    frozen date so these ticks sort AFTER the arrival-stamped quote from step 1.
-    base = datetime(2025, 1, 27, 9, 30, tzinfo=IST).astimezone(UTC)
-    for i, price in enumerate(["23000", "23000", "23000", "23200", "23200"]):
-        orch.publish_tick(
-            Tick(instrument_token="256265", exchange_segment=ExchangeSegment.NSE_CM,
-                 ltp=Decimal(price), timestamp=base + timedelta(minutes=5 * i), is_index=True)
-        )
+        # 2) Drive a bullish breakout with timestamped index ticks (deterministic candle
+        #    boundaries); the SDK stamps arrival time in reality, but the pipeline logic is
+        #    identical. Use the frozen date so these sort AFTER the quote from step 1.
+        base = datetime(2025, 1, 27, 9, 30, tzinfo=IST).astimezone(UTC)
+        for i, price in enumerate(["23000", "23000", "23000", "23200", "23200"]):
+            orch.publish_tick(
+                Tick(instrument_token=NIFTY_TOKEN, exchange_segment=ExchangeSegment.NSE_CM,
+                     ltp=Decimal(price), timestamp=base + timedelta(minutes=5 * i), is_index=True)
+            )
 
-    # Entry placed & filled via the paper broker...
-    assert orch.positions.open_position_count() == 1
-    # ...and the coordinator subscribed the option's quotes for exit tracking.
-    assert any(not isidx and any(t.endswith("CE") for t in toks)
-               for toks, isidx in neo.subscriptions)
-
-
-# -- Real Kotak socket envelope (from live probe) -------------------------------------
-
-
-def test_unwrap_nested_stock_feed():
-    from algo_trading.broker.live_feed import _unwrap
-    msg = {"type": "stock_feed", "data": [{"tk": "44612", "ltp": "597.30", "oi": "467870"}]}
-    mtype, recs = _unwrap(msg)
-    assert mtype == "stock_feed" and len(recs) == 1 and recs[0]["oi"] == "467870"
+        # Entry placed & filled via the paper broker...
+        assert orch.positions.open_position_count() == 1
+        # ...and the coordinator subscribed the option's quotes for exit tracking.
+        assert wait_for(lambda: any(t.endswith("CE") for t in ws.subscribed))
+    finally:
+        orch._coordinator.stop()
 
 
-def test_dispatch_captures_oi_from_socket_envelope():
-    neo = FakeNeo()
-    ticks: list = []
-    coord = LiveFeedCoordinator(_settings(), neo, on_tick=ticks.append, on_order_event=lambda e: None)
-    coord.start()
-    # exact shape seen from the live feed (nested data array; token=tk, volume=v, oi=oi)
-    neo.on_message({"type": "stock_feed", "data": [
-        {"tk": "44612", "ltp": "597.30", "oi": "467870", "v": "298740", "e": "nse_fo"},
-        {"tk": "44613", "name": "ack"},  # subscription-ack record -> ignored
-    ]})
-    assert len(ticks) == 1
-    assert ticks[0].instrument_token == "44612"
-    assert ticks[0].oi == 467870
-    assert ticks[0].volume == 298740
-
-
-def test_dispatch_order_envelope_routes_to_order_feed():
-    neo = FakeNeo()
-    events: list = []
-    coord = LiveFeedCoordinator(_settings(), neo, on_tick=lambda t: None, on_order_event=events.append)
-    coord.start()
-    neo.on_message({"type": "order_feed", "data": [
-        {"tag": "alg1", "ordSt": "complete", "fldQty": "75", "qty": "75", "nOrdNo": "B1"}]})
-    assert len(events) == 1 and events[0].state is OrderState.FILLED
-
-
-# -- Reconnect storm (regression) -------------------------------------------------------
-
-
-class DeadSocketNeo:
-    """Mimics the SDK after an *abrupt* connection loss.
-
-    On a dead socket the SDK's ``subscribe()`` tries to stand up a fresh websocket. That
-    attempt fails, fires ``on_error`` (re-entering our handler), then raises. This is the
-    shape that produced the 14k-thread / FD-exhaustion storm on the live server.
-    """
-
-    def __init__(self, cap: int = 500):
-        self.on_message = self.on_error = self.on_close = self.on_open = None
-        self.subscribe_calls = 0
-        self.max_nesting = 0
-        self._depth = 0
-        self._cap = cap
-
-    def subscribe(self, instrument_tokens, isIndex=False, isDepth=False):
-        self.subscribe_calls += 1
-        if self.subscribe_calls > self._cap:
-            raise RuntimeError("runaway guard tripped")  # keeps a buggy impl from hanging
-        self._depth += 1
-        self.max_nesting = max(self.max_nesting, self._depth)
-        try:
-            if self.on_error is not None:
-                self.on_error("Connection to remote host was lost.")
-        finally:
-            self._depth -= 1
-        raise RuntimeError("can't start new thread")
-
-    def subscribe_to_orderfeed(self):
-        pass
-
-
-def _wire_dead_socket():
-    neo = DeadSocketNeo()
-    coord = LiveFeedCoordinator(
-        _settings(), neo, on_tick=lambda t: None, on_order_event=lambda e: None
+def test_a_cash_segment_equity_mark_is_not_routed_as_an_index_tick(engine):
+    """``normalize_tick`` flags any nse_cm/bse_cm quote ``is_index``, and broker EQUITY positions
+    are marked on nse_cm. Routing keys off the registered index TOKEN, not that flag, so an
+    equity mark must not build index candles."""
+    settings = _settings(mode=TradingMode.PAPER)
+    neo = FakeNeoV3()
+    orch = Orchestrator(
+        settings, scrip_master=ScripMaster([]), broker=PaperBroker(), neo_client=neo,
+        strategy=VwapBreakoutStrategy(settings), repo=Repository(engine),
     )
-    coord._feed._sleep = lambda *_: None  # no real backoff sleeps in tests
-    coord._feed._subscriptions = {
-        "256265": {"instrument_token": "256265", "exchange_segment": "nse_cm"}
-    }
-    neo.on_error = coord._on_error  # what start() installs
-    return neo, coord
+    assert orch.attach_live_feeds() is True
+    try:
+        ws = neo.sockets[0]
+        assert wait_for(lambda: ws.connected)
+        builder = orch._candles["NIFTY-IDX"]
+
+        ws.push(scrip("CRAMC-EQ", segment="nse_cm", ltp=512.0))
+        assert wait_for(lambda: orch._ltp.get("CRAMC-EQ") == Decimal("512"))
+
+        assert builder.flush() is None, "an equity mark was fed into the index candle builder"
+    finally:
+        orch._coordinator.stop()
 
 
-def test_abrupt_ws_loss_does_not_reenter_reconnect():
-    """A reconnect triggered from on_error must not recurse when the retry itself errors."""
-    neo, coord = _wire_dead_socket()
-
-    with contextlib.suppress(RuntimeError):  # runaway guard; a correct impl never trips it
-        coord._on_error("Connection to remote host was lost.")
-
-    assert neo.max_nesting == 1, f"reconnect re-entered itself (depth {neo.max_nesting})"
-
-
-def test_abrupt_ws_loss_bounds_total_subscribe_attempts():
-    """One connection loss must cost a bounded number of connection attempts, not 6**depth."""
-    neo, coord = _wire_dead_socket()
-
-    with contextlib.suppress(RuntimeError):
-        coord._on_error("Connection to remote host was lost.")
-
-    assert neo.subscribe_calls <= 6, (
-        f"one drop caused {neo.subscribe_calls} connection attempts; "
-        "each leaks a socket + thread on the real SDK"
-    )
-
-
-def test_reconnect_skipped_off_hours_makes_no_subscribe_attempt():
-    """Off-hours, a dropped socket must NOT be reconnected — each attempt leaks a socket+thread on
-    the SDK, and over a weekend that exhausts threads/FDs. The gate is what stops it."""
-    from algo_trading.broker.market_data import FeedHandler
-
-    calls = {"n": 0}
-
-    class _Neo:
-        def subscribe(self, **_k):
-            calls["n"] += 1
-
-    fh = FeedHandler(_settings(), on_tick=lambda t: None, reconnect_allowed=lambda: False)
-    fh._neo = _Neo()
-    fh._subscriptions = {"256265": {"instrument_token": "256265", "exchange_segment": "nse_cm"}}
-
-    assert fh.reconnect() is False
-    assert calls["n"] == 0  # no leaky resubscribe off-hours
-
-
-def test_reconnect_proceeds_in_hours():
-    """With the gate open, reconnect resubscribes as normal."""
-    from algo_trading.broker.market_data import FeedHandler
-
-    calls = {"n": 0}
-
-    class _Neo:
-        def subscribe(self, **_k):
-            calls["n"] += 1
-
-    fh = FeedHandler(_settings(), on_tick=lambda t: None, reconnect_allowed=lambda: True)
-    fh._neo = _Neo()
-    fh._subscriptions = {"256265": {"instrument_token": "256265", "exchange_segment": "nse_cm"}}
-
-    assert fh.reconnect() is True
-    assert calls["n"] == 1
-
-
-# -- Stale-feed watchdog ---------------------------------------------------------------
+# -- Stale-feed watchdog (orchestrator side) -------------------------------------------
 #
-# A subscription issued before the SDK's websocket finishes connecting is silently dropped:
-# the feed sits open and empty until something tears the socket down. These cover the
-# watchdog that reconnects instead of waiting for that teardown.
+# A subscription issued before the SDK's websocket finishes connecting is silently dropped: the
+# feed sits open and empty until something tears the socket down. These cover the watchdog that
+# reconnects instead of waiting for that teardown.
 
 
 class _FakeCoordinator:
@@ -385,12 +563,3 @@ def test_failed_reconnect_still_starts_the_cooldown(engine):
     assert orch.recover_stale_feed(now=100.0) is False
     orch.recover_stale_feed(now=105.0)
     assert coord.reconnects == 1
-
-
-def test_coordinator_reconnect_resubscribes_order_feed():
-    neo = FakeNeo()
-    coord = LiveFeedCoordinator(_settings(), neo, on_tick=lambda t: None, on_order_event=lambda e: None)
-    coord.start()
-    neo.orderfeed = False  # simulate the socket going away
-    assert coord.reconnect() is True
-    assert neo.orderfeed is True  # order feed re-subscribed alongside the quote feed

@@ -185,7 +185,7 @@ def main() -> None:
             try:
                 # Reconnects a feed that went quiet — including a subscription the SDK dropped
                 # because it was issued before the websocket finished connecting. Gated to the feed
-                # window: off-hours the reconnect would no-op anyway (see FeedHandler.reconnect), so
+                # window: off-hours the coordinator refuses the reconnect anyway, so
                 # skipping the call avoids pointless stale-reconnect log noise between sessions.
                 if in_feed_window(datetime.now(UTC), settings):
                     orch.recover_stale_feed()
