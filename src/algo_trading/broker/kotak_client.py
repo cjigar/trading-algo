@@ -252,21 +252,40 @@ class KotakClient:
             if err or str(resp.get("status", "")).upper() == "ERROR":
                 raise BrokerError(f"historical_data error: {err or resp.get('message') or resp}", retryable=False)
         rows = self._as_list_strict(resp)
+        if rows is None:
+            # SUCCESS-shaped but no candles list: the broker's shape changed. An empty window is
+            # an empty LIST, so this must never look like one.
+            log.warning("historical_no_candles_list", neosymbol=neosymbol, interval=interval,
+                        response_keys=sorted(resp) if isinstance(resp, dict) else type(resp).__name__)
+            return []
         step = timedelta(minutes=timeframe_minutes)
         out: dict[datetime, Candle] = {}
+        unreadable = still_open = 0
         for row in rows:
             candle = _parse_history_row(row, symbol, step)
-            if candle is not None and candle.end <= closed_before:
+            if candle is None:
+                unreadable += 1
+            elif candle.end > closed_before:
+                still_open += 1  # the in-progress bucket: expected, not a drop
+            else:
                 out[candle.start] = candle
+        # "The broker gave us nothing" (an empty list: weekend/holiday) is silent; "the broker gave
+        # us something we could not use" must never look the same.
+        if unreadable:
+            log.warning("historical_rows_unreadable", neosymbol=neosymbol, interval=interval,
+                        rows=len(rows), dropped=unreadable, kept=len(out))
+        elif rows and not out:
+            log.warning("historical_all_candles_open", neosymbol=neosymbol, interval=interval,
+                        rows=len(rows), still_open=still_open)
         return [out[k] for k in sorted(out)]
 
     @staticmethod
-    def _as_list_strict(resp: Any) -> list:
-        """The candle rows of a historical_data response, or [] for any other shape.
+    def _as_list_strict(resp: Any) -> list | None:
+        """The candle rows of a historical_data response, or None if there is no candles list.
         Live shape: ``{"status": "SUCCESS", "data": {"candles": [[t, o, h, l, c, v], ...]}}``."""
         data = resp.get("data") if isinstance(resp, dict) else None
         rows = data.get("candles") if isinstance(data, dict) else None
-        return rows if isinstance(rows, list) else []
+        return rows if isinstance(rows, list) else None
 
     def quotes(self, tokens: list[tuple[str, str]]) -> dict[str, Decimal]:
         """Batched REST LTP lookup — one call for every token.

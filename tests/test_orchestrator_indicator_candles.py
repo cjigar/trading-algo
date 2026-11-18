@@ -3,6 +3,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from freezegun import freeze_time
+from structlog.testing import capture_logs
 
 from algo_trading.domain.enums import ExchangeSegment
 from algo_trading.domain.models import Tick
@@ -218,9 +219,65 @@ def test_naive_timestamp_row_is_dropped_not_guessed(engine):
 
 
 @freeze_time("2026-11-16 06:00:00")
-def test_unsupported_index_announces_once_and_returns_zero(engine, caplog):
+def test_unsupported_index_announces_once_and_returns_zero(engine):
     neo = FakeHistoryNeo({"status": "ERROR", "message": "Invalid neosymbol"})
     orch = _orch(engine, neo)
-    orch.backfill_indicator_candles()
-    orch.backfill_indicator_candles()
+    with capture_logs() as logs:
+        orch.backfill_indicator_candles()
+        orch.backfill_indicator_candles()
     assert orch.index_backfill_unavailable is True
+    assert [e["event"] for e in logs].count("index_backfill_unavailable") == 1
+    assert [e["log_level"] for e in logs if e["event"] == "index_backfill_unavailable"] == ["error"]
+
+
+def _warnings(logs):
+    return [e for e in logs if e["log_level"] == "warning"]
+
+
+@freeze_time("2026-11-16 06:00:00")
+def test_rows_present_but_all_unreadable_warns_loudly(engine):
+    """Broker drops the +0530 offset: every row is dropped. Must not look like an empty window."""
+    rows = [["2026-11-16T09:15:00", 804, 808, 802, 804, 1], ["2026-11-16T09:20:00", 804, 806, 801, 802, 2]]
+    orch = _orch(engine, FakeHistoryNeo(_resp(rows)))
+    with capture_logs() as logs:
+        assert orch.backfill_candles(Underlying.NIFTY, 5, lookback=1) == 0
+    w = [e for e in _warnings(logs) if e["event"] == "historical_rows_unreadable"]
+    assert len(w) == 1 and w[0]["rows"] == 2 and w[0]["dropped"] == 2 and w[0]["kept"] == 0
+
+
+@freeze_time("2026-11-16 06:00:00")
+def test_partial_drop_warns_with_counts(engine):
+    rows = [_row("09:15", day="2026-11-16"), _row("09:20", c="0", day="2026-11-16")]
+    orch = _orch(engine, FakeHistoryNeo(_resp(rows)))
+    with capture_logs() as logs:
+        assert orch.backfill_candles(Underlying.NIFTY, 5, lookback=1) == 1
+    w = [e for e in _warnings(logs) if e["event"] == "historical_rows_unreadable"]
+    assert len(w) == 1 and w[0]["dropped"] == 1 and w[0]["kept"] == 1
+
+
+@freeze_time("2026-11-16 06:00:00")
+@pytest.mark.parametrize("resp", [
+    {"status": "SUCCESS", "data": {}}, {"status": "SUCCESS", "data": {"candles": "x"}},
+    {"status": "SUCCESS", "data": None}, {"status": "SUCCESS"},
+])
+def test_success_without_a_candles_list_warns(engine, resp):
+    orch = _orch(engine, FakeHistoryNeo(resp))
+    with capture_logs() as logs:
+        assert orch.backfill_candles(Underlying.NIFTY, 5, lookback=1) == 0
+    assert [e["event"] for e in _warnings(logs)].count("historical_no_candles_list") == 1
+
+
+@freeze_time("2026-11-16 06:00:00")
+def test_genuinely_empty_window_does_not_warn(engine):
+    orch = _orch(engine, FakeHistoryNeo(_resp([])))
+    with capture_logs() as logs:
+        assert orch.backfill_candles(Underlying.NIFTY, 5, lookback=1) == 0
+    assert _warnings(logs) == []
+
+
+@freeze_time("2026-11-16 03:48:00")  # 09:18 IST: the 09:15 bucket is still open
+def test_only_open_candle_returned_is_not_an_unreadable_drop(engine):
+    orch = _orch(engine, FakeHistoryNeo(_resp([_row("09:15", day="2026-11-16")])))
+    with capture_logs() as logs:
+        assert orch.backfill_candles(Underlying.NIFTY, 5, lookback=1) == 0
+    assert [e["event"] for e in _warnings(logs)] == ["historical_all_candles_open"]
