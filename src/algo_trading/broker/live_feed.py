@@ -37,6 +37,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from datetime import UTC, datetime
 from typing import Any
 
@@ -97,7 +98,8 @@ class LiveFeedCoordinator:
 
         self._lock = threading.RLock()  # guards the registry; never held across a bridge call
         self._subs: dict[str, tuple[str, str]] = {}  # token -> (exchange segment, intent)
-        self._applied: set[str] = set()  # tokens issued to the CURRENT bridge run
+        self._applied: set[str] = set()  # tokens the SDK has ACCEPTED on the current run
+        self._epoch = 0  # bumped per bridge run, so a late credit cannot cross a restart
         self._run_started_at: float | None = None  # monotonic, when the current run began
 
     # -- Lifecycle ---------------------------------------------------------------------
@@ -125,15 +127,23 @@ class LiveFeedCoordinator:
     def subscribe_option(self, instrument_token: str, exchange_segment: ExchangeSegment) -> None:
         """Subscribe an instrument's quotes (called when a position opens or a chain widens).
 
-        Idempotent: a token already subscribed on the current run is not re-issued. The token is
-        registered either way, so a later restart resubscribes it even if the bridge is down now.
+        Idempotent: a token the SDK has already accepted on this run is not re-issued. The token
+        is registered either way, so a later restart resubscribes it even if the bridge is down.
+
+        It then offers the whole uncredited set, not just this token — that makes every
+        subscription a retry of anything the SDK previously rejected, which is the only way a
+        token lost mid-reconnect gets back on the socket without waiting for a restart (and a
+        restart will not come: the index and the rest of the chain keep the feed from going
+        stale).
+
+        A token whose call is still in flight is therefore offered again, so a burst of
+        subscriptions can re-send a token the SDK is about to accept anyway. That is deliberate:
+        a duplicate subscribe costs one frame and the SDK ignores it, while skipping one costs a
+        strike that never streams again. Do not "fix" it by crediting in-flight tokens.
         """
-        token = str(instrument_token)
         with self._lock:
-            self._subs[token] = (exchange_segment.value, _QUOTE_INTENT)
-            if token in self._applied:
-                return
-        self._subscribe([(exchange_segment.value, token)], _QUOTE_INTENT)
+            self._subs[str(instrument_token)] = (exchange_segment.value, _QUOTE_INTENT)
+        self._apply_subscriptions()
 
     def is_stale(self) -> bool:
         """True when the feed should be delivering ticks and is not.
@@ -186,6 +196,7 @@ class LiveFeedCoordinator:
         with self._lock:
             # A new run is subscribed to nothing, whatever the previous one managed to apply.
             self._applied.clear()
+            self._epoch += 1
         self._run_started_at = time.monotonic()
         self._bridge.start()
 
@@ -204,30 +215,66 @@ class LiveFeedCoordinator:
         )
 
     def _apply_subscriptions(self) -> None:
-        """Issue every registered token that this run has not been given yet, grouped by intent.
+        """Offer every registered token the SDK has not yet accepted on this run, by intent.
 
-        A failure is logged and leaves those tokens unapplied, so the next restart retries them;
-        it must never propagate, or one refused subscription would take the whole feed down.
+        Idempotent and safe to call as often as something registers a token: already-credited
+        tokens are skipped, so a repeat call is free. A failure is logged and leaves those tokens
+        uncredited, so the next call (or restart) retries them; it must never propagate, or one
+        refused subscription would take the whole feed down.
         """
         with self._lock:
+            epoch = self._epoch
             pending: dict[str, list[tuple[str, str]]] = {}
             for token, (segment, intent) in self._subs.items():
                 if token not in self._applied:
                     pending.setdefault(intent, []).append((segment, token))
         for intent, tokens in pending.items():
-            self._subscribe(tokens, intent)
+            self._subscribe(tokens, intent, epoch)
 
-    def _subscribe(self, tokens: list[tuple[str, str]], intent: str) -> None:
+    def _subscribe(self, tokens: list[tuple[str, str]], intent: str, epoch: int) -> None:
         """Issue one subscribe call. ``tokens`` are ``(exchange_segment, instrument_token)``
-        pairs, in the bridge's own order."""
+        pairs, in the bridge's own order. Nothing is credited here — see ``_on_subscribe_done``.
+        """
         if not tokens:
             return
         try:
-            self._bridge.subscribe(tokens, intent)
-        except Exception as exc:  # noqa: BLE001 - the registry keeps them for the next restart
+            future = self._bridge.subscribe(tokens, intent)
+        except Exception as exc:  # noqa: BLE001 - the registry keeps them for the next attempt
             log.error("feed_subscribe_failed", intent=intent, count=len(tokens), error=str(exc))
             return
+        if future is None:  # could not even be scheduled; the bridge reported it
+            log.error("feed_subscribe_dropped", intent=intent, count=len(tokens))
+            return
+        future.add_done_callback(
+            lambda fut: self._on_subscribe_done(fut, epoch, tokens, intent)
+        )
+
+    def _on_subscribe_done(
+        self, future: Future, epoch: int, tokens: list[tuple[str, str]], intent: str
+    ) -> None:
+        """Credit tokens only once the SDK has ACCEPTED them, and only for the run that asked.
+
+        ``bridge.subscribe()`` returning means the call was scheduled, not applied: the SDK
+        raises ``NotConnectedError`` while it is inside its own reconnect and remembers a
+        subscription only on success, so it will not replay a failed one either. Crediting on
+        return would make ``_apply_subscriptions`` skip that token for the life of the run while
+        the index keeps the feed looking healthy — the feed reporting coverage it does not have.
+
+        The epoch check is why the credit cannot cross a restart: this runs on the bridge thread
+        once the call completes, by which time the trading loop may have started a new run that
+        owes its own subscribe.
+        """
+        if future.cancelled():
+            log.error("feed_subscribe_cancelled", intent=intent, count=len(tokens))
+            return
+        exc = future.exception()
+        if exc is not None:
+            log.error("feed_subscribe_rejected", intent=intent, count=len(tokens), error=str(exc))
+            return
         with self._lock:
+            if epoch != self._epoch:
+                log.info("feed_subscribe_stale_run", intent=intent, count=len(tokens))
+                return
             self._applied.update(token for _segment, token in tokens)
         log.info("feed_subscribed", intent=intent, count=len(tokens))
 

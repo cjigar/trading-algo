@@ -175,15 +175,20 @@ class SFeedThread:
         if run is None:
             self._report(RuntimeError("sfeed bridge not running; submitted coroutine dropped"))
             return
-        self._submit_to(run, coro_factory)
+        self._submit_to(run, coro_factory)  # fire-and-forget: the future is deliberately dropped
 
-    def _submit_to(self, run: _Run, coro_factory: Callable[[], Coroutine[Any, Any, Any]]) -> None:
+    def _submit_to(
+        self, run: _Run, coro_factory: Callable[[], Coroutine[Any, Any, Any]]
+    ) -> Future | None:
         """Run ``coro_factory()`` on *this* run's loop. The caller resolves the run once and passes
-        it here, so liveness check, target loop and the work itself all refer to one generation."""
+        it here, so liveness check, target loop and the work itself all refer to one generation.
+
+        Returns the scheduled future, or None if it could not be scheduled (already reported).
+        """
         loop = run.loop
         if not run.live() or loop is None or loop.is_closed():
             self._report(RuntimeError("sfeed bridge not running; submitted coroutine dropped"))
-            return
+            return None
 
         # The coroutine is created on the loop thread, so a loop that closes underneath us can
         # never leave an un-awaited coroutine object behind.
@@ -203,10 +208,21 @@ class SFeedThread:
         except RuntimeError:
             coro.close()
             self._report(RuntimeError("sfeed bridge loop closed; submitted coroutine dropped"))
-            return
+            return None
         fut.add_done_callback(self._on_submit_done)
+        return fut
 
-    def subscribe(self, tokens: list[tuple[str, str]], intent: str) -> None:
+    def subscribe(self, tokens: list[tuple[str, str]], intent: str) -> Future | None:
+        """Subscribe ``(exchange_segment, instrument_token)`` pairs with the given intent.
+
+        RETURNING IS NOT EVIDENCE OF SUBSCRIPTION. This raises only when the bridge is down at
+        call time; the SDK call itself happens later on the bridge loop and can still fail --
+        ``SFeedWebSocket._subscribe`` raises ``NotConnectedError`` while the SDK is inside its own
+        reconnect and ``SubscriptionError`` on a failed send, and it remembers the tokens only on
+        success, so a failed subscribe is not replayed by its next reconnect either. The returned
+        future is the only thing that says the call was applied: await/callback it, or treat the
+        subscription as unconfirmed. ``None`` means it could not even be scheduled (reported).
+        """
         method = _INTENTS.get(intent)
         if method is None:
             raise ValueError(
@@ -241,7 +257,7 @@ class SFeedThread:
             else:
                 await fn(ws_tokens)
 
-        self._submit_to(run, _do)
+        return self._submit_to(run, _do)
 
     # ------------------------------------------------------------------ internals
     def _report(self, exc: Exception) -> None:

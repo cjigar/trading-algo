@@ -86,7 +86,9 @@ def coordinator():
     yield make
     for coord, neo in made:
         for ws in neo.sockets:
-            ws.release_connect()  # never leave a bridge thread parked in connect()
+            # Never leave a bridge thread parked inside connect() or a subscribe call.
+            ws.release_connect()
+            ws.release_subscribe()
         coord.stop()
 
 
@@ -153,18 +155,113 @@ def test_subscribe_option_uses_full_scrips_so_open_interest_survives(coordinator
 
 
 def test_subscribe_option_is_idempotent(coordinator):
+    """A token the SDK has already accepted on this run is not re-issued.
+
+    The wait is on the CREDIT, not on the socket: the credit is what the guard reads, and it
+    lands just after the call is recorded. Waiting on ``ws.subscribed`` (or on nothing at all)
+    would let the repeat calls race the credit and make this test unable to fail.
+    """
     neo = FakeNeoV3()
     coord, _ticks, _events = coordinator(neo)
     coord.start()
     ws = neo.sockets[0]
 
     coord.subscribe_option("11536", ExchangeSegment.NSE_FO)
-    assert wait_for(lambda: "11536" in ws.subscribed)
+    assert wait_for(lambda: "11536" in coord._applied)
+    assert ws.subscribed["11536"] == "subscribe_scrips"
+
     coord.subscribe_option("11536", ExchangeSegment.NSE_FO)
     coord.subscribe_option("11536", ExchangeSegment.NSE_FO)
 
-    assert wait_for(lambda: True, timeout=0.1)  # let any extra call land before counting
-    assert [tokens for _m, tokens in ws.calls].count(["11536"]) == 1
+    def scrips_calls() -> list[list[str]]:
+        return [tokens for method, tokens in ws.calls if method == "subscribe_scrips"]
+
+    assert not wait_for(lambda: len(scrips_calls()) > 1, timeout=0.5), (
+        f"an already-subscribed token was re-issued: {ws.calls}"
+    )
+
+
+def test_a_rejected_subscribe_is_not_credited_and_is_retried(coordinator):
+    """``bridge.subscribe()`` is fire-and-forget: it raises only if the bridge is down at call
+    time. The SDK's own ``_subscribe`` raises ``NotConnectedError`` while it is inside its
+    internal reconnect and records the token only on success, so it will not replay it either.
+    Crediting when the call was merely *scheduled* would make ``subscribe_option`` early-return
+    forever for a token that never streams — with no staleness, because the index keeps ticking.
+    """
+    from neo_api_client.websocket.feed.exceptions import NotConnectedError
+
+    neo = FakeNeoV3(FakeFeedWs(scrips_errors=[NotConnectedError("WebSocket is not connected")]))
+    coord, _ticks, _events = coordinator(neo)
+    coord.start()
+    ws = neo.sockets[0]
+    assert wait_for(lambda: ws.subscribed.get(NIFTY_TOKEN) == "subscribe_index")
+
+    coord.subscribe_option("11536", ExchangeSegment.NSE_FO)  # rejected inside the SDK
+
+    assert not wait_for(lambda: "11536" in coord._applied, timeout=0.5), (
+        "a rejected subscription was credited as applied"
+    )
+    assert "11536" not in ws.subscribed
+
+    # The next subscription re-offers everything still uncredited, so the lost token recovers.
+    coord.subscribe_option("11537", ExchangeSegment.NSE_FO)
+    assert wait_for(lambda: {"11536", "11537"} <= set(ws.subscribed)), (
+        f"the rejected token was never retried: {ws.subscribed}"
+    )
+
+
+def test_only_the_new_runs_own_subscribe_credits_it(coordinator, monkeypatch):
+    """A subscribe can be suspended INSIDE the SDK call (the real one awaits an ack for up to
+    5s), which is a window a restart lands in. Whatever becomes of the departing call, the new
+    run is credited only by its OWN call — otherwise it skips a token nobody subscribed for it.
+    """
+    monkeypatch.setattr("algo_trading.broker.sfeed_thread._JOIN_TIMEOUT_S", 0.2)
+    departing, arriving = FakeFeedWs(hold_subscribe=True), FakeFeedWs(hold_subscribe=True)
+    neo = FakeNeoV3(departing, arriving)
+    coord, _ticks, _events = coordinator(neo)
+    coord._connect_grace_seconds = 0.0
+
+    coord.start()  # the index subscribe parks inside the departing socket's call
+    assert departing.subscribing.wait(3)
+
+    assert coord.reconnect() is True  # a new generation; its own subscribe parks too
+    assert arriving.subscribing.wait(3)
+
+    departing.release_subscribe()
+    assert not wait_for(lambda: coord._applied, timeout=0.5), (
+        f"the new run was credited before its own subscribe landed: {coord._applied}"
+    )
+    assert departing.calls == []  # the departing run's parked call never reached its socket
+
+    arriving.release_subscribe()
+    assert wait_for(lambda: NIFTY_TOKEN in coord._applied), "the new run never got credited"
+
+
+def test_a_credit_for_a_replaced_run_is_discarded(coordinator):
+    """The epoch guard itself.
+
+    The credit is applied from the bridge thread once the SDK accepts the call, and the
+    generation can change in between — ``subscribe_option`` runs on the bridge thread (via
+    ``_dispatch`` -> ``on_tick`` -> ``publish_tick``) while ``reconnect()`` runs on the trading
+    loop. Every end-to-end interleaving that reaches this guard has the task cancelled first (so
+    it is the cancelled branch that fires, covered above); the guard is therefore pinned
+    directly, because a credit it lets through would make ``_apply_subscriptions`` skip a token
+    the new run never asked for.
+    """
+    from concurrent.futures import Future
+
+    neo = FakeNeoV3()
+    coord, _ticks, _events = coordinator(neo)
+    coord.start()
+    stale_epoch = coord._epoch
+    assert coord.reconnect() is True
+    assert coord._epoch != stale_epoch
+
+    done: Future = Future()
+    done.set_result(None)  # the departing run's call did succeed
+    coord._on_subscribe_done(done, stale_epoch, [("nse_fo", "99999")], "scrips")
+
+    assert "99999" not in coord._applied, "a replaced run's credit was applied to the new one"
 
 
 # -- Dispatch: typed v3 messages -> ticks ----------------------------------------------

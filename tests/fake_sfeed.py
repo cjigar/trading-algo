@@ -47,21 +47,40 @@ class FakeFeedWs:
     """Async stand-in for ``SFeedWebSocket``.
 
     ``push()`` is called from the test thread and the iterator yields what it queued, which is
-    how a real socket behaves from the bridge's point of view. ``hold_connect`` keeps
-    ``connect()`` pending so a test can act inside the connect window (release it with
-    ``release_connect()``); ``connect_error`` fails the connect instead.
+    how a real socket behaves from the bridge's point of view.
+
+    Knobs, each modelled on a real SDK behaviour:
+    - ``hold_connect`` keeps ``connect()`` pending so a test can act inside the connect window
+      (release with ``release_connect()``); ``connect_error`` fails the connect instead.
+    - ``scrips_errors`` raises the given exceptions from successive ``subscribe_scrips`` calls
+      WITHOUT recording them, which is what ``client.py:880-912`` does: ``NotConnectedError``
+      while the SDK is inside its own reconnect, ``SubscriptionError`` on a failed send, and
+      ``self._subscriptions`` updated only on success -- so a failed subscribe is not replayed
+      on the SDK's next reconnect either.
+    - ``hold_subscribe`` parks inside a subscribe call before it records anything (release with
+      ``release_subscribe()``). The real call awaits an ack for up to ``ack_wait_timeout`` = 5s,
+      which is a window a restart can land in.
     """
 
     def __init__(
-        self, *, hold_connect: bool = False, connect_error: Exception | None = None
+        self,
+        *,
+        hold_connect: bool = False,
+        connect_error: Exception | None = None,
+        hold_subscribe: bool = False,
+        scrips_errors: list[Exception] | None = None,
     ) -> None:
         self._queue: deque = deque()
         self._hold = hold_connect
         self._connect_error = connect_error
+        self._hold_subscribe = hold_subscribe
+        self._scrips_errors = iter(scrips_errors or [])
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
         self._open: asyncio.Event | None = None
+        self._sub_gate: asyncio.Event | None = None
         self.connecting = threading.Event()  # set once connect() is under way
+        self.subscribing = threading.Event()  # set once a held subscribe is parked
         self.connected = False
         self.closed = False
         self.calls: list[tuple[str, list[str]]] = []  # (subscribe method, instrument tokens)
@@ -116,11 +135,26 @@ class FakeFeedWs:
         """instrument_token -> the subscribe method it was requested with."""
         return {tok: method for method, tokens in self.calls for tok in tokens}
 
+    def release_subscribe(self) -> None:
+        """Let a parked subscribe call finish. Idempotent."""
+        self._hold_subscribe = False
+        loop, gate = self._loop, self._sub_gate
+        if loop is not None and gate is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):  # loop closed under us
+                loop.call_soon_threadsafe(gate.set)
+
     # -- subscriptions (real SFeedWebSocket signatures) ------------------------------
     async def _rec(self, name: str, tokens) -> None:
+        if self._hold_subscribe:
+            self._sub_gate = asyncio.Event()
+            self.subscribing.set()
+            await self._sub_gate.wait()
         self.calls.append((name, [t.instrument_token for t in tokens]))
 
     async def subscribe_scrips(self, tokens):
+        err = next(self._scrips_errors, None)
+        if err is not None:
+            raise err  # like the SDK: nothing recorded, nothing replayed on its reconnect
         await self._rec("subscribe_scrips", tokens)
 
     async def subscribe_scrips_lite(self, tokens):
