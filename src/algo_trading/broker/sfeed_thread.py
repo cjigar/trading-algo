@@ -8,8 +8,10 @@ hands every message to a *sync* callback. Async is confined here: callers only s
 Health contract: ``is_running()`` means "connecting or delivering" -- it must NOT be read as
 "the feed is up". ``start()`` returns, and ``is_running()`` reports True, as soon as the bridge
 loop is up: that is *before* ``connect()`` is attempted, and with the installed SDK the connect
-window can last tens of seconds (a 10s socket open timeout per attempt x ``max_connect_retries``,
-plus a 10s authentication wait), during which the bridge is "running" and has delivered nothing.
+window can last well over a minute (a 10s socket open timeout per attempt x
+``max_connect_retries`` + 1 attempts, then ``_authenticate``, which waits up to 10s for a frame
+and retries that up to ten times, i.e. ~100s on its own) -- all of it with the bridge "running"
+and nothing delivered.
 Staleness is the consumer's problem (the coordinator wires ``live_feed.is_stale()``); never treat
 ``is_running()`` as evidence that ticks are arriving.
 
@@ -34,6 +36,9 @@ THREADING (the consumer owns all synchronisation):
 - ``subscribe``/``submit`` pin the run they resolved and schedule onto *that* run's loop. If the
   bridge restarts in between, the work is dropped and reported instead of being applied to the
   departing generation's websocket (which would leave the new run healthy and unsubscribed).
+  Pinned work re-checks the generation after EVERY suspension point, not just at task entry: the
+  normal subscribe parks on the connect window, which is long enough to span a whole restart, and
+  a departing run publishes ``connected`` and then awaits before it clears its ``ws``.
 """
 
 from __future__ import annotations
@@ -197,8 +202,15 @@ class SFeedThread:
         async def _do() -> None:
             assert run.connected is not None
             await run.connected.wait()
-            if run.ws is None:  # connect failed; the bridge is exiting
+            # Re-check the generation AFTER the suspension point. The entry check in _submit_to
+            # only covers the window before the first await: parking here (the normal path, since
+            # subscribe() is issued inside the connect window) spans a whole restart, and the
+            # departing run's teardown sets `connected` and awaits before it clears `ws` -- so
+            # this coroutine would otherwise wake up and subscribe to a socket on its way out.
+            if run.ws is None:  # connect failed (or this run already closed its socket)
                 raise RuntimeError("sfeed connect failed; subscription not applied")
+            if self._current is not run or not run.live():
+                raise RuntimeError("sfeed bridge stopped or restarted; subscription not applied")
             fn = getattr(run.ws, method)
             if intent in _NO_TOKEN_INTENTS:
                 await fn()

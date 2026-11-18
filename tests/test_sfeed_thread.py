@@ -299,6 +299,47 @@ def test_subscribe_does_not_apply_to_a_departing_run(monkeypatch):
         assert not old.is_alive()
 
 
+def test_subscribe_parked_on_connect_does_not_apply_to_a_departing_run(monkeypatch):
+    """The normal Task-6 path: subscribe() is issued inside the connect window, so its work parks
+    on ``connected.wait()``. A restart while it is parked must not land it on the old websocket --
+    re-check the generation after EVERY suspension point, not only at task entry."""
+    monkeypatch.setattr("algo_trading.broker.sfeed_thread._JOIN_TIMEOUT_S", 0.2)
+    errors: list[Exception] = []
+    release = threading.Event()
+    connecting = threading.Event()
+
+    class Blocking(FakeWs):
+        async def connect(self):
+            connecting.set()
+            while not release.is_set():  # held open across the restart
+                await asyncio.sleep(0.01)
+            self.connected = True
+
+    ws_a, ws_b = Blocking(), FakeWs()
+    wss = iter([ws_a, ws_b])
+    t = SFeedThread(lambda: next(wss), lambda m: None, errors.append)
+    t.start()
+    assert connecting.wait(3)
+    old = t._thread
+
+    t.subscribe([("nse_cm", "11536")], "scrips")  # parks on connected.wait()
+    t.stop()  # run A is told to go; its subscribe is still parked
+    t.start()  # run B is now the current generation
+    try:
+        release.set()
+        assert _wait(lambda: any("restarted" in str(e) for e in errors)), (
+            "parked subscription was applied silently to the departing run"
+        )
+        time.sleep(0.2)
+        assert ws_a.calls == [], "subscription landed on the departing run's websocket"
+        assert ws_b.calls == []  # not re-aimed either; the subscriber was told instead
+    finally:
+        release.set()
+        t.stop()
+        old.join(3)
+        assert not old.is_alive()
+
+
 def test_submitted_work_is_dropped_after_a_generation_change(monkeypatch):
     """Work already queued on a run's loop must not execute once that run stopped being current."""
     monkeypatch.setattr("algo_trading.broker.sfeed_thread._JOIN_TIMEOUT_S", 0.2)
