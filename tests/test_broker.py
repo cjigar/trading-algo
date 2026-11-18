@@ -286,3 +286,86 @@ def test_sdk_is_v3_and_vendored_wheel_is_retired():
 
     assert neo_api_client.__version__.startswith("3."), neo_api_client.__version__
     assert not list((pathlib.Path(__file__).parents[1] / "vendor").glob("*.whl"))
+
+
+# -- v3 typed errors, constructor timeout, asserted auth state ---------------------------
+
+
+def _raising_neo(exc: Exception):
+    class _Neo:
+        calls = 0
+
+        def positions(self):
+            type(self).calls += 1
+            raise exc
+
+    return _Neo
+
+
+@pytest.mark.parametrize(
+    "exc_name,expected,attempts",
+    [
+        ("AuthenticationError", "auth", 1),
+        ("AuthorizationError", "auth", 1),
+        ("RateLimitError", "retryable", 3),
+        ("NetworkError", "retryable", 3),
+        ("TimeoutError", "retryable", 3),
+        ("ServerError", "retryable", 3),
+        ("ValidationError", "rejected", 1),
+        ("OrderError", "rejected", 1),
+        ("ConfigurationError", "terminal", 1),
+    ],
+)
+def test_v3_typed_exceptions_map_to_internal_errors(monkeypatch, exc_name, expected, attempts):
+    import neo_api_client
+
+    from algo_trading.broker.base import BrokerError
+
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _s: None)
+    # Message deliberately free of every legacy fragment so only the TYPE can classify it.
+    neo_cls = _raising_neo(getattr(neo_api_client, exc_name)("zzz"))
+    client = KotakClient(get_settings(), neo_client=neo_cls())
+    if expected == "auth":
+        with pytest.raises(AuthError):
+            client.positions()
+    elif expected == "rejected":
+        with pytest.raises(OrderRejected) as ei:
+            client.positions()
+        assert ei.value.retryable is False
+    else:
+        with pytest.raises(BrokerError) as ei:
+            client.positions()
+        assert not isinstance(ei.value, (AuthError, OrderRejected))
+    assert neo_cls.calls == attempts
+
+
+def test_string_fragment_fallback_still_classifies_bare_exceptions(monkeypatch):
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _s: None)
+    neo_cls = _raising_neo(RuntimeError("session expired"))
+    with pytest.raises(AuthError):
+        KotakClient(get_settings(), neo_client=neo_cls()).positions()
+
+
+def test_read_before_totp_validate_raises_instead_of_returning_empty():
+    import neo_api_client
+
+    neo = neo_api_client.NeoAPI(consumer_key="k", environment="prod")  # never logged in
+    client = KotakClient(get_settings(), neo_client=neo)
+    with pytest.raises(AuthError):
+        client.positions()
+
+
+def test_session_manager_builds_client_with_bounded_timeout():
+    from algo_trading.broker.auth import SessionManager
+    from algo_trading.config.secrets import KotakSecrets
+
+    seen: dict = {}
+
+    def fake_cls(**kwargs):
+        seen.update(kwargs)
+
+    settings = get_settings()
+    SessionManager(settings, KotakSecrets())._build_client(fake_cls)
+    assert seen["timeout"] == settings.broker_timeout_seconds
+    assert seen["timeout"] is not None and seen["timeout"] > 0
+    assert seen["consumer_key"] is not None  # untouched

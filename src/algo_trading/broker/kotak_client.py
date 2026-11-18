@@ -21,7 +21,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from algo_trading.broker.base import AuthError, BrokerError, OrderRejected
 from algo_trading.broker.ratelimit import RateLimiter
@@ -31,9 +31,77 @@ from algo_trading.observability.logging import get_logger
 
 log = get_logger("broker.kotak")
 
-# Rejection message fragments that are worth retrying (transient) vs terminal.
+# FALLBACK ONLY. v3 raises typed exceptions (see _classify_typed); these substring checks remain
+# for anything that still surfaces as a bare Exception or inside a response body's errMsg.
 _RETRYABLE_FRAGMENTS = ("timeout", "temporarily", "try again", "rate", "busy", "network")
 _AUTH_FRAGMENTS = ("token", "unauthor", "session", "login", "expired")
+
+
+# neo_api_client.TimeoutError shadows the builtin: it is imported under an alias and the builtin
+# is never caught by bare name in this module.
+from neo_api_client import (  # noqa: E402
+    AuthenticationError as _SdkAuthenticationError,
+)
+from neo_api_client import (
+    AuthorizationError as _SdkAuthorizationError,
+)
+from neo_api_client import (
+    ConfigurationError as _SdkConfigurationError,
+)
+from neo_api_client import (
+    NetworkError as _SdkNetworkError,
+)
+from neo_api_client import (
+    OrderError as _SdkOrderError,
+)
+from neo_api_client import (
+    RateLimitError as _SdkRateLimitError,
+)
+from neo_api_client import (
+    ServerError as _SdkServerError,
+)
+from neo_api_client import (
+    TimeoutError as _SdkTimeoutError,
+)
+from neo_api_client import (
+    ValidationError as _SdkValidationError,
+)
+from neo_api_client import (
+    WebSocketError as _SdkWebSocketError,
+)
+
+_SDK_AUTH = (_SdkAuthenticationError, _SdkAuthorizationError)
+_SDK_TRANSIENT = (
+    _SdkRateLimitError, _SdkNetworkError, _SdkTimeoutError, _SdkServerError, _SdkWebSocketError,
+)
+# The broker (or the SDK's own validation) refused the request: re-sending the same thing cannot
+# succeed, and for an order it could duplicate it. Terminal.
+_SDK_REJECTED = (_SdkOrderError, _SdkValidationError)
+
+
+def _classify_typed(exc: Exception) -> BrokerError | None:
+    """Map a v3 typed exception to the project's errors, or None if it is not a typed one."""
+    if isinstance(exc, _SDK_AUTH):
+        return AuthError(str(exc))
+    if isinstance(exc, _SDK_REJECTED):
+        return OrderRejected(str(exc), retryable=False)
+    if isinstance(exc, _SDK_TRANSIENT):
+        return BrokerError(str(exc))  # retryable
+    if isinstance(exc, _SdkConfigurationError):
+        err = BrokerError(str(exc))
+        err.retryable = False  # type: ignore[attr-defined]
+        return err
+    return None
+
+
+def _should_retry(exc: BaseException) -> bool:
+    """Retry transient BrokerErrors only. Re-authenticating and rejections are not fixed by
+    re-sending the same request."""
+    return (
+        isinstance(exc, BrokerError)
+        and not isinstance(exc, (AuthError, OrderRejected))
+        and getattr(exc, "retryable", True)
+    )
 
 
 def _load_neo_api():  # pragma: no cover - requires the external SDK
@@ -64,6 +132,15 @@ class KotakClient:
     def _client(self) -> Any:
         if self._neo is None:
             raise AuthError("No authenticated Kotak client bound; log in first.")
+        # The SDK does not raise on a pre-2FA read: positions() answers with an error dict that
+        # _as_list would turn into a plausible-looking (or empty) list, i.e. "flat account".
+        # Its own session state is the source of truth, so assert it. Test fakes that carry no
+        # ``configuration`` are skipped.
+        cfg = getattr(self._neo, "configuration", None)
+        if cfg is not None and not (
+            getattr(cfg, "edit_token", None) and getattr(cfg, "edit_sid", None)
+        ):
+            raise AuthError("Kotak session is not authenticated (totp_validate not completed).")
         return self._neo
 
     # -- Order operations --------------------------------------------------------------
@@ -183,7 +260,7 @@ class KotakClient:
     # -- SDK call plumbing (retryable) -------------------------------------------------
 
     @retry(
-        retry=retry_if_exception_type(BrokerError),
+        retry=retry_if_exception(_should_retry),
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=0.5, max=4),
         reraise=True,
@@ -197,6 +274,10 @@ class KotakClient:
         except OrderRejected:
             raise  # terminal rejection: do not retry
         except Exception as exc:  # noqa: BLE001 - normalize SDK errors
+            typed = _classify_typed(exc)
+            if typed is not None:
+                raise typed from exc
+            # Fallback for bare exceptions the SDK still raises.
             msg = str(exc).lower()
             if any(frag in msg for frag in _AUTH_FRAGMENTS):
                 raise AuthError(str(exc)) from exc

@@ -89,6 +89,7 @@ class SessionManager:
             access_token=None,  # not used by the TOTP login; session token is set post-validate
             neo_fin_key=self._settings.kotak_neo_fin_key,
             consumer_key=self._secrets.access_token.get_secret_value(),
+            timeout=self._settings.broker_timeout_seconds,  # SDK default is unbounded
         )
 
     @staticmethod
