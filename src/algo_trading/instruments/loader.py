@@ -1,7 +1,7 @@
 """Load and combine scrip masters for the configured underlyings.
 
 In live mode the CSVs are downloaded via the Kotak SDK; otherwise they are read from a local
-cache directory (``scrip_cache/<segment>.csv``) so paper mode can run without the broker SDK.
+cache directory (``scrip_cache/<segment>.csv``) so paper mode needs no SDK download or login.
 Fails closed with a clear message if no source is available.
 """
 

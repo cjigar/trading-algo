@@ -1,7 +1,7 @@
 """Kotak Neo broker client wrapper.
 
-This is the ONLY module that imports ``neo_api_client``. The import is lazy so paper mode
-and the test suite run without the SDK installed. The wrapper:
+This is the ONLY module that imports ``neo_api_client``. The import is lazy so the SDK is
+only loaded when a live client is actually built (the SDK is a hard dependency). The wrapper:
   - converts typed domain objects to the SDK's string parameters,
   - selects the correct exchange segment (nse_fo for NIFTY, bse_fo for SENSEX),
   - retries transient failures (tenacity),
