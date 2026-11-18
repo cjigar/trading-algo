@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 import time
 
@@ -12,17 +13,16 @@ from algo_trading.broker.sfeed_thread import SFeedThread
 
 
 class FakeWs:
-    """Minimal async stand-in for SFeedWebSocket."""
+    """Async stand-in with the REAL SFeedWebSocket method set and signatures (see
+    test_intents_match_real_sdk). No network."""
 
-    def __init__(self, messages=(), raise_after: Exception | None = None) -> None:
+    def __init__(
+        self, messages=(), raise_after: Exception | None = None, end: bool = False
+    ) -> None:
         self._messages = list(messages)
         self._raise_after = raise_after
-        self.calls: list[
-            tuple[
-                str,
-                list,
-            ]
-        ] = []
+        self._end = end  # iterator terminates normally, like the SDK giving up
+        self.calls: list[tuple[str, list]] = []
         self.connected = False
         self.closed = False
         self.loop_ids: list[int] = []
@@ -41,19 +41,46 @@ class FakeWs:
             yield m
         if self._raise_after is not None:
             raise self._raise_after
+        if self._end:
+            return
         await asyncio.Event().wait()  # idle until cancelled, like a live socket
 
-    def _record(self, name):
-        async def _m(tokens):
-            self.loop_ids.append(id(asyncio.get_running_loop()))
-            self.calls.append((name, [(t.exchange_segment, t.instrument_token) for t in tokens]))
+    async def _rec(self, name, tokens):
+        self.loop_ids.append(id(asyncio.get_running_loop()))
+        self.calls.append((name, [(t.exchange_segment, t.instrument_token) for t in tokens]))
 
-        return _m
+    async def subscribe_scrips(self, tokens):
+        await self._rec("subscribe_scrips", tokens)
 
-    def __getattr__(self, name):
-        if name.startswith(("subscribe_", "unsubscribe_")):
-            return self._record(name)
-        raise AttributeError(name)
+    async def subscribe_scrips_lite(self, tokens):
+        await self._rec("subscribe_scrips_lite", tokens)
+
+    async def subscribe_index(self, tokens):
+        await self._rec("subscribe_index", tokens)
+
+    async def subscribe_depth(self, tokens):
+        await self._rec("subscribe_depth", tokens)
+
+    async def subscribe_full_depth(self, tokens):
+        await self._rec("subscribe_full_depth", tokens)
+
+    async def subscribe_exchange(self):  # real SDK signature: no tokens
+        await self._rec("subscribe_exchange", [])
+
+
+def test_intents_match_real_sdk():
+    """The intent map and the fake are both checked against the installed SDK."""
+    from neo_api_client import SFeedWebSocket
+
+    from algo_trading.broker.sfeed_thread import _INTENTS, _NO_TOKEN_INTENTS
+
+    for intent, name in _INTENTS.items():
+        real = inspect.signature(getattr(SFeedWebSocket, name))
+        fake = inspect.signature(getattr(FakeWs, name))
+        assert inspect.iscoroutinefunction(getattr(SFeedWebSocket, name))
+        assert list(real.parameters) == list(fake.parameters), name
+        takes_tokens = len(real.parameters) > 1
+        assert takes_tokens == (intent not in _NO_TOKEN_INTENTS), intent
 
 
 def _wait(pred, timeout=3.0):
@@ -148,7 +175,7 @@ def test_connect_failure_reaches_on_error(started):
     assert _wait(lambda: errors)
     assert isinstance(errors[0], ConnectionError)
     assert _wait(lambda: not t.is_running())
-    assert not t._thread.is_alive()
+    assert _wait(lambda: not t._thread.is_alive())
     assert t._loop.is_closed()
 
 
@@ -246,3 +273,94 @@ def test_start_is_idempotent_single_thread(started):
     first = t._thread
     t.start()
     assert t._thread is first
+
+
+def test_iterator_exhaustion_is_terminal_and_reported(started):
+    errors: list[Exception] = []
+    got: list = []
+    t = started(FakeWs(messages=[1, 2], end=True), got.append, errors.append)
+    assert _wait(lambda: not t.is_running())
+    assert got == [1, 2]
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    with pytest.raises(RuntimeError):
+        t.subscribe([("nse_cm", "1")], "scrips")
+
+
+def test_exchange_intent_calls_sdk_without_tokens(started):
+    ws = FakeWs()
+    t = started(ws, lambda m: None, lambda e: None)
+    t.subscribe([], "exchange")
+    assert _wait(lambda: ws.calls == [("subscribe_exchange", [])])
+    with pytest.raises(ValueError):
+        t.subscribe([("nse_cm", "1")], "exchange")
+
+
+def test_stop_racing_start_is_not_lost(monkeypatch):
+    got: list = []
+    ws = FakeWs(messages=[1, 2, 3])
+
+    class Slow(SFeedThread):
+        def _run(self, run):
+            time.sleep(0.3)  # widen the window before the loop is published
+            super()._run(run)
+
+    t = Slow(lambda: ws, got.append, lambda e: None)
+    starter = threading.Thread(target=t.start)
+    starter.start()
+    time.sleep(0.05)
+    t.stop()
+    starter.join()
+    assert not t.is_running()
+    assert _wait(lambda: not t._thread.is_alive())
+    assert got == []
+    assert not ws.connected
+
+
+def test_restart_from_on_error_on_bridge_thread_gives_working_new_run():
+    wss = [FakeWs(messages=[1], end=True), FakeWs(messages=[9])]
+    it = iter(wss)
+    got: list = []
+    errors: list[Exception] = []
+    holder: dict = {}
+
+    def on_error(e):
+        errors.append(e)
+        if len(errors) == 1:  # Task-6-style restart, executed on the bridge thread
+            holder["t"].stop()
+            holder["t"].start()
+
+    t = SFeedThread(lambda: next(it), got.append, on_error)
+    holder["t"] = t
+    t.start()
+    try:
+        assert _wait(lambda: got == [1, 9])
+        assert _wait(lambda: t.is_running())
+        t.subscribe([("nse_cm", "5")], "scrips")
+        assert _wait(lambda: wss[1].calls == [("subscribe_scrips", [("nse_cm", "5")])])
+        assert len(errors) == 1  # no misdiagnosed connect failure
+        assert wss[0].closed
+    finally:
+        t.stop()
+
+
+def test_stop_timeout_is_reported_and_start_makes_new_run(monkeypatch):
+    monkeypatch.setattr("algo_trading.broker.sfeed_thread._JOIN_TIMEOUT_S", 0.2)
+    errors: list[Exception] = []
+
+    class Wedged(FakeWs):
+        async def close(self):
+            await asyncio.sleep(0.8)
+
+    wss = iter([Wedged(), FakeWs()])
+    t = SFeedThread(lambda: next(wss), lambda m: None, errors.append)
+    t.start()
+    old = t._thread
+    t.stop()
+    assert any("did not stop" in str(e) for e in errors)
+    assert not t.is_running()
+    t.start()  # must not no-op onto the dying thread
+    assert t._thread is not old
+    assert t.is_running()
+    t.stop()
+    old.join(3)
+    assert not old.is_alive()

@@ -5,12 +5,23 @@ runs a private asyncio event loop in a daemon thread, drains the websocket's asy
 hands every message to a *sync* callback. Async is confined here: callers only see ``start`` /
 ``stop`` / ``subscribe`` / ``submit``.
 
-A failed ``connect()`` is reported and then ends the thread (``is_running()`` turns False) so a
-dead bridge is detectable; restart policy belongs to the caller. ``subscribe()`` on a bridge that
-is not running raises.
+Health contract: ``is_running()`` is True only while the bridge can deliver. Every way the feed can
+die ends the thread (so ``is_running()`` turns False) *and* reports through ``on_error`` first:
+a failed ``connect()``, and the SDK's iterator ending normally (``StopAsyncIteration`` is the SDK's
+terminal "reconnection exhausted / closed" signal, not an exception). Restart policy belongs to the
+caller; the SDK handles socket-level reconnects itself. ``subscribe()`` on a bridge that is not
+running raises. A drain *exception* is reported but leaves the loop alive for ``submit``/``stop``.
 
-Failure policy (mirrors ``live_feed`` / ``market_data``): a problem in the feed, in a callback or
-in a submitted coroutine is reported through ``on_error`` and never kills the bridge thread.
+THREADING (the consumer owns all synchronisation):
+- ``on_message`` ALWAYS runs on the bridge thread, concurrently with the caller's trading loop. It
+  may mutate consumer state, so the consumer must guard that state itself.
+- ``on_error`` has NO single affinity: it runs on the bridge thread for connect / drain / callback
+  failures, and on the *caller's* thread when ``submit``/``subscribe`` find the bridge dead.
+- ``stop()`` called from a bridge-thread callback (e.g. ``on_error`` -> ``stop(); start()``) does
+  not join; the old thread finishes on its own while ``start()`` creates a fully independent run.
+- Each ``start()`` is an independent run with its own thread, loop and websocket; a departing run
+  never touches a newer run's state. ``stop()`` blocks up to ``_JOIN_TIMEOUT_S`` (worst-case stall
+  at the call site) and reports a wedged bridge through ``on_error``.
 """
 
 from __future__ import annotations
@@ -35,10 +46,28 @@ _INTENTS: dict[str, str] = {
     "index": "subscribe_index",
     "depth": "subscribe_depth",
     "full_depth": "subscribe_full_depth",
-    "exchange": "subscribe_exchange",
+    "exchange": "subscribe_exchange",  # SDK takes no tokens
 }
+_NO_TOKEN_INTENTS = frozenset({"exchange"})
 
-_JOIN_TIMEOUT_S = 10.0
+# Worst-case time stop() blocks its caller (and start() waits for the loop to come up).
+_JOIN_TIMEOUT_S = 2.0
+
+
+class _Run:
+    """State of one start()..exit generation. Only its own thread writes to it."""
+
+    def __init__(self) -> None:
+        self.thread: threading.Thread | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.ws: Any = None
+        self.async_stop: asyncio.Event | None = None
+        self.connected: asyncio.Event | None = None
+        self.stop_requested = threading.Event()  # sticky: survives a stop() that races start()
+        self.ready = threading.Event()  # loop is up and accepting coroutines
+
+    def alive(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
 
 
 class SFeedThread:
@@ -51,49 +80,56 @@ class SFeedThread:
         self._ws_factory = ws_factory
         self._on_message = on_message
         self._on_error = on_error
-        self._thread: threading.Thread | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._ws: Any = None
-        self._stop_event: asyncio.Event | None = None
-        self._ready = threading.Event()  # loop is accepting coroutines
         self._lock = threading.Lock()
-        self._connected: asyncio.Event | None = None
+        self._current: _Run | None = None
+
+    @property
+    def _thread(self) -> threading.Thread | None:
+        run = self._current
+        return run.thread if run else None
+
+    @property
+    def _loop(self) -> asyncio.AbstractEventLoop | None:
+        run = self._current
+        return run.loop if run else None
 
     # ------------------------------------------------------------------ public API
     def start(self) -> None:
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            cur = self._current
+            if cur is not None and cur.alive() and not cur.stop_requested.is_set():
                 return
-            self._ready.clear()
-            self._thread = threading.Thread(target=self._run, name="sfeed-bridge", daemon=True)
-            self._thread.start()
-        self._ready.wait(timeout=_JOIN_TIMEOUT_S)
+            # A previous run that was told to stop (or died) is never reused: new, independent run.
+            run = _Run()
+            run.thread = threading.Thread(
+                target=self._run, args=(run,), name="sfeed-bridge", daemon=True
+            )
+            self._current = run
+            run.thread.start()
+        run.ready.wait(timeout=_JOIN_TIMEOUT_S)
 
     def stop(self) -> None:
         with self._lock:
-            thread, loop, stop_event = self._thread, self._loop, self._stop_event
-        if thread is None:
+            run = self._current
+        if run is None:
             return
-        if loop is not None and stop_event is not None and not loop.is_closed():
-            with contextlib.suppress(RuntimeError):  # loop closed between the check and the call
-                loop.call_soon_threadsafe(stop_event.set)
-        if thread is not threading.current_thread():
-            thread.join(timeout=_JOIN_TIMEOUT_S)
-            if thread.is_alive():
-                log.error("sfeed_thread_stop_timeout")
-                return
-        with self._lock:
-            if self._thread is thread:
-                self._thread = None
+        self._request_stop(run)
+        thread = run.thread
+        if thread is None or thread is threading.current_thread():
+            return  # called from a bridge callback: cannot join ourselves
+        thread.join(timeout=_JOIN_TIMEOUT_S)
+        if thread.is_alive():
+            self._report(RuntimeError(f"sfeed bridge did not stop within {_JOIN_TIMEOUT_S}s"))
 
     def is_running(self) -> bool:
-        thread = self._thread
-        return thread is not None and thread.is_alive()
+        run = self._current
+        return run is not None and run.alive() and not run.stop_requested.is_set()
 
     def submit(self, coro_factory: Callable[[], Coroutine[Any, Any, Any]]) -> None:
         """Fire-and-forget: run ``coro_factory()`` on the bridge loop. Errors go to ``on_error``."""
-        loop = self._loop
-        if not self.is_running() or loop is None or loop.is_closed():
+        run = self._current
+        loop = run.loop if run else None
+        if run is None or not self.is_running() or loop is None or loop.is_closed():
             self._report(RuntimeError("sfeed bridge not running; submitted coroutine dropped"))
             return
 
@@ -117,17 +153,24 @@ class SFeedThread:
             raise ValueError(
                 f"unknown subscribe intent {intent!r}; expected one of {sorted(_INTENTS)}"
             )
-        if not self.is_running():
+        if intent in _NO_TOKEN_INTENTS and tokens:
+            raise ValueError(f"intent {intent!r} takes no tokens")
+        run = self._current
+        if run is None or not self.is_running():
             # Raise rather than no-op: a caller must never believe it subscribed when it did not.
             raise RuntimeError("sfeed bridge is not running; cannot subscribe")
         ws_tokens = [WsToken(seg, tok) for seg, tok in tokens]
 
         async def _do() -> None:
-            assert self._connected is not None
-            await self._connected.wait()
-            if self._ws is None:  # connect failed; the bridge is exiting
+            assert run.connected is not None
+            await run.connected.wait()
+            if run.ws is None:  # connect failed; the bridge is exiting
                 raise RuntimeError("sfeed connect failed; subscription not applied")
-            await getattr(self._ws, method)(ws_tokens)
+            fn = getattr(run.ws, method)
+            if intent in _NO_TOKEN_INTENTS:
+                await fn()
+            else:
+                await fn(ws_tokens)
 
         self.submit(_do)
 
@@ -139,6 +182,13 @@ class SFeedThread:
         except Exception:  # noqa: BLE001 - an error handler must never kill the bridge
             log.exception("sfeed_on_error_failed")
 
+    def _request_stop(self, run: _Run) -> None:
+        run.stop_requested.set()  # sticky; _main re-checks it after publishing async_stop
+        loop, ev = run.loop, run.async_stop
+        if loop is not None and ev is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):  # loop closed between the check and the call
+                loop.call_soon_threadsafe(ev.set)
+
     def _on_submit_done(self, fut: Future) -> None:
         if fut.cancelled():  # bridge stopped/died before the work ran
             self._report(RuntimeError("sfeed bridge stopped; submitted coroutine cancelled"))
@@ -147,12 +197,12 @@ class SFeedThread:
         if exc is not None and isinstance(exc, Exception):
             self._report(exc)
 
-    def _run(self) -> None:
+    def _run(self, run: _Run) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        self._loop = loop
+        run.loop = loop
         try:
-            loop.run_until_complete(self._main())
+            loop.run_until_complete(self._main(run))
         except Exception as exc:  # noqa: BLE001
             self._report(exc)
         finally:
@@ -161,41 +211,49 @@ class SFeedThread:
             except Exception:  # noqa: BLE001
                 log.exception("sfeed_shutdown_asyncgens_failed")
             loop.close()
-            self._ready.set()  # never leave start() waiting
+            run.ready.set()  # never leave start() waiting
 
-    async def _main(self) -> None:
-        self._stop_event = asyncio.Event()
-        self._connected = asyncio.Event()
-        self._ready.set()
+    async def _main(self, run: _Run) -> None:
+        run.async_stop = asyncio.Event()
+        run.connected = asyncio.Event()
+        if run.stop_requested.is_set():  # stop() raced start(): honour it, deliver nothing
+            run.async_stop.set()
+        run.ready.set()
         ws: Any = None
         drain: asyncio.Task | None = None
         try:
-            try:
-                ws = self._ws_factory()
-                await ws.connect()
-                self._ws = ws
-            except Exception as exc:  # noqa: BLE001
-                self._report(exc)
-                return  # failed connect ends the thread so is_running() turns False
-            finally:
-                self._connected.set()
-            drain = asyncio.create_task(self._drain(ws))
-            await self._stop_event.wait()
+            if not run.async_stop.is_set():
+                try:
+                    ws = self._ws_factory()
+                    await ws.connect()
+                    run.ws = ws
+                except Exception as exc:  # noqa: BLE001
+                    self._report(exc)
+                    run.stop_requested.set()  # failed connect ends the thread
+                    return
+                finally:
+                    run.connected.set()
+                drain = asyncio.create_task(self._drain(run, ws))
+            await run.async_stop.wait()
         finally:
+            run.connected.set()
+            run.stop_requested.set()  # from here on is_running() is False
             if drain is not None:
                 drain.cancel()
                 await asyncio.gather(drain, return_exceptions=True)
             await self._cancel_others()
-            if ws is not None:
+            if run.ws is not None:
                 try:
-                    await ws.close()
+                    await run.ws.close()
                 except Exception as exc:  # noqa: BLE001
                     self._report(exc)
-            self._ws = None
+            run.ws = None  # this run's own state only; never a newer generation's
 
-    async def _drain(self, ws: Any) -> None:
+    async def _drain(self, run: _Run, ws: Any) -> None:
         try:
             async for message in ws:
+                if run.stop_requested.is_set():
+                    return
                 try:
                     self._on_message(message)
                 except Exception as exc:  # noqa: BLE001 - one bad message must not stop the feed
@@ -204,6 +262,11 @@ class SFeedThread:
             raise
         except Exception as exc:  # noqa: BLE001
             self._report(exc)
+            return
+        # Normal exhaustion = SDK gave up (reconnects exhausted or closed). Terminal, not quiet.
+        if not run.stop_requested.is_set():
+            self._report(RuntimeError("sfeed feed ended (iterator exhausted)"))
+            self._request_stop(run)
 
     @staticmethod
     async def _cancel_others() -> None:
