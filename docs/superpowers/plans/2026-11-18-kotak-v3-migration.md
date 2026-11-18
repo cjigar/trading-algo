@@ -237,3 +237,35 @@ then resolves `OrderData.order_id` back to the originating `client_tag`.
 **Interaction with Task 9:** Task 9 blocks re-entry after an ambiguous submit until a reconcile
 proves whether the order exists. A working order feed is the faster, more precise signal for
 that, so Task 9 should not assume reconcile-only.
+
+---
+
+### Task 11: Assert option-chain coverage (silent incomplete data -> loud)
+
+**Added 2026-11-18 after Task 6's re-review, which called this "the single highest-value
+follow-up on this branch".** Gates live arming alongside Tasks 9 and 10.
+
+**The defect (pre-existing, verified):** `src/algo_trading/feed/option_chain.py:172-182`
+(`aggregate_oi`) sums over whatever `_quotes` happens to hold. A strike that never ticks
+contributes **0 OI** to the CE-vs-PE ratio the OI strategy trades on — with no log, no count
+check and no staleness. Nothing anywhere compares the expected chain-window size against the
+tokens that have actually ticked, so incomplete coverage is invisible to the running system.
+
+**Why this gates live:** it is not merely an observability gap. A missing strike silently biases
+the aggregate the entry decision is made from, so the strategy can trade on a chain it believes
+is complete and is not. It is also what makes every remaining subscription-loss path SILENT
+rather than loud — including Task 6's accepted residual (a token the SDK rejects mid-reconnect
+stays unsubscribed until the next ATM drift).
+
+**Interfaces:** a coverage check comparing the expected window size (per `chain_rewindowed`) with
+the count of distinct option tokens that have produced snapshots in the interval. Short coverage
+must be reported loudly and must be visible to the strategy path, not only to logs.
+
+- [ ] **Step 1:** Write the failing test — an aggregate computed over a window where N strikes
+      never ticked is flagged as short-coverage rather than silently summing them as 0 OI.
+- [ ] **Step 2:** Run it. Expected: FAIL (the aggregate is returned as if complete).
+- [ ] **Step 3:** Implement. Decide, and record, whether short coverage should *block* an entry
+      or merely annotate the decision — blocking is safer but can stall a session on one dead
+      strike; annotating keeps trading but needs the operator to see it.
+- [ ] **Step 4:** Run it. Expected: PASS.
+- [ ] **Step 5:** Commit.
