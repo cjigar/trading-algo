@@ -10,7 +10,8 @@ die ends the thread (so ``is_running()`` turns False) *and* reports through ``on
 a failed ``connect()``, and the SDK's iterator ending normally (``StopAsyncIteration`` is the SDK's
 terminal "reconnection exhausted / closed" signal, not an exception). Restart policy belongs to the
 caller; the SDK handles socket-level reconnects itself. ``subscribe()`` on a bridge that is not
-running raises. A drain *exception* is reported but leaves the loop alive for ``submit``/``stop``.
+running raises. A drain *exception* is terminal too (reported, then the thread exits); only an exception in the
+``on_message`` callback is contained and the feed continues.
 
 THREADING (the consumer owns all synchronisation):
 - ``on_message`` ALWAYS runs on the bridge thread, concurrently with the caller's trading loop. It
@@ -261,7 +262,9 @@ class SFeedThread:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
+            # A raised iterator is as finished as an exhausted one: terminal, not idle.
             self._report(exc)
+            self._request_stop(run)
             return
         # Normal exhaustion = SDK gave up (reconnects exhausted or closed). Terminal, not quiet.
         if not run.stop_requested.is_set():

@@ -141,13 +141,18 @@ def test_stop_joins_thread_closes_loop_and_ws():
     t.stop()  # idempotent
 
 
-def test_drain_exception_reaches_on_error_and_thread_survives(started):
+def test_drain_exception_is_terminal_and_reported(started):
     errors: list[Exception] = []
+    got: list = []
     ws = FakeWs(messages=[1], raise_after=RuntimeError("boom"))
-    t = started(ws, lambda m: None, errors.append)
-    assert _wait(lambda: errors)
-    assert isinstance(errors[0], RuntimeError)
-    assert t.is_running()
+    t = started(ws, got.append, errors.append)
+    assert _wait(lambda: not t.is_running())
+    assert _wait(lambda: not t._thread.is_alive())
+    assert got == [1]
+    assert len(errors) == 1 and str(errors[0]) == "boom"
+    assert ws.closed
+    with pytest.raises(RuntimeError):
+        t.subscribe([("nse_cm", "1")], "scrips")
 
 
 def test_callback_exception_goes_to_on_error_and_drain_continues(started):
