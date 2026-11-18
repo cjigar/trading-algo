@@ -5,6 +5,10 @@ runs a private asyncio event loop in a daemon thread, drains the websocket's asy
 hands every message to a *sync* callback. Async is confined here: callers only see ``start`` /
 ``stop`` / ``subscribe`` / ``submit``.
 
+A failed ``connect()`` is reported and then ends the thread (``is_running()`` turns False) so a
+dead bridge is detectable; restart policy belongs to the caller. ``subscribe()`` on a bridge that
+is not running raises.
+
 Failure policy (mirrors ``live_feed`` / ``market_data``): a problem in the feed, in a callback or
 in a submitted coroutine is reported through ``on_error`` and never kills the bridge thread.
 """
@@ -90,7 +94,7 @@ class SFeedThread:
         """Fire-and-forget: run ``coro_factory()`` on the bridge loop. Errors go to ``on_error``."""
         loop = self._loop
         if not self.is_running() or loop is None or loop.is_closed():
-            log.warning("sfeed_submit_ignored_not_running")
+            self._report(RuntimeError("sfeed bridge not running; submitted coroutine dropped"))
             return
 
         # The coroutine is created on the loop thread, so a loop that closes underneath us can
@@ -103,7 +107,7 @@ class SFeedThread:
             fut: Future = asyncio.run_coroutine_threadsafe(coro, loop)
         except RuntimeError:
             coro.close()
-            log.warning("sfeed_submit_ignored_loop_closed")
+            self._report(RuntimeError("sfeed bridge loop closed; submitted coroutine dropped"))
             return
         fut.add_done_callback(self._on_submit_done)
 
@@ -113,13 +117,16 @@ class SFeedThread:
             raise ValueError(
                 f"unknown subscribe intent {intent!r}; expected one of {sorted(_INTENTS)}"
             )
+        if not self.is_running():
+            # Raise rather than no-op: a caller must never believe it subscribed when it did not.
+            raise RuntimeError("sfeed bridge is not running; cannot subscribe")
         ws_tokens = [WsToken(seg, tok) for seg, tok in tokens]
 
         async def _do() -> None:
             assert self._connected is not None
             await self._connected.wait()
-            if self._ws is None:  # connect failed; already reported via on_error
-                return
+            if self._ws is None:  # connect failed; the bridge is exiting
+                raise RuntimeError("sfeed connect failed; subscription not applied")
             await getattr(self._ws, method)(ws_tokens)
 
         self.submit(_do)
@@ -133,7 +140,8 @@ class SFeedThread:
             log.exception("sfeed_on_error_failed")
 
     def _on_submit_done(self, fut: Future) -> None:
-        if fut.cancelled():
+        if fut.cancelled():  # bridge stopped/died before the work ran
+            self._report(RuntimeError("sfeed bridge stopped; submitted coroutine cancelled"))
             return
         exc = fut.exception()
         if exc is not None and isinstance(exc, Exception):
@@ -168,11 +176,10 @@ class SFeedThread:
                 self._ws = ws
             except Exception as exc:  # noqa: BLE001
                 self._report(exc)
-                ws = None
+                return  # failed connect ends the thread so is_running() turns False
             finally:
                 self._connected.set()
-            if ws is not None:
-                drain = asyncio.create_task(self._drain(ws))
+            drain = asyncio.create_task(self._drain(ws))
             await self._stop_event.wait()
         finally:
             if drain is not None:

@@ -147,7 +147,43 @@ def test_connect_failure_reaches_on_error(started):
     t = started(Bad(), lambda m: None, errors.append)
     assert _wait(lambda: errors)
     assert isinstance(errors[0], ConnectionError)
-    assert t.is_running()
+    assert _wait(lambda: not t.is_running())
+    assert not t._thread.is_alive()
+    assert t._loop.is_closed()
+
+
+def test_subscribe_after_failed_connect_raises(started):
+    errors: list[Exception] = []
+
+    class Bad(FakeWs):
+        async def connect(self):
+            raise ConnectionError("nope")
+
+    t = started(Bad(), lambda m: None, errors.append)
+    assert _wait(lambda: not t.is_running())
+    with pytest.raises(RuntimeError):
+        t.subscribe([("nse_cm", "1")], "scrips")
+
+
+def test_subscribe_never_started_raises():
+    t = SFeedThread(lambda: FakeWs(), lambda m: None, lambda e: None)
+    with pytest.raises(RuntimeError):
+        t.subscribe([("nse_cm", "1")], "scrips")
+
+
+def test_subscribe_racing_failed_connect_reports_not_silent(started):
+    errors: list[Exception] = []
+
+    class Slow(FakeWs):
+        async def connect(self):
+            await asyncio.sleep(0.2)
+            raise ConnectionError("late")
+
+    t = started(Slow(), lambda m: None, errors.append)
+    t.subscribe([("nse_cm", "1")], "scrips")  # accepted: thread still alive, connect pending
+    assert _wait(lambda: len(errors) >= 2)
+    assert any(isinstance(e, ConnectionError) for e in errors)
+    assert any(isinstance(e, RuntimeError) for e in errors)
 
 
 def test_subscribe_from_sync_side_reaches_fake(started):
@@ -191,8 +227,9 @@ def test_unknown_intent_raises_value_error(started):
         t.subscribe([("nse_cm", "1")], "bogus")
 
 
-def test_submit_when_not_running_is_noop():
-    t = SFeedThread(lambda: FakeWs(), lambda m: None, lambda e: None)
+def test_submit_when_not_running_reports_and_drops():
+    errors: list[Exception] = []
+    t = SFeedThread(lambda: FakeWs(), lambda m: None, errors.append)
     called = []
 
     async def work():
@@ -200,6 +237,7 @@ def test_submit_when_not_running_is_noop():
 
     t.submit(lambda: work())  # never started: must not raise or leak an un-awaited coroutine
     assert not called
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
     assert not t.is_running()
 
 
