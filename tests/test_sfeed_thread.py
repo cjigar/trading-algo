@@ -340,6 +340,41 @@ def test_subscribe_parked_on_connect_does_not_apply_to_a_departing_run(monkeypat
         assert not old.is_alive()
 
 
+def test_subscribe_parked_on_a_slow_connect_still_lands(started):
+    """The HAPPY path of the parked-subscribe seam.
+
+    Every coordinator subscribe is issued inside the connect window (``start()`` returns before
+    ``connect()`` completes), so the normal case is a subscription that parks on
+    ``connected.wait()`` and must be APPLIED when the connect finishes. Only the refusals were
+    pinned; without this test a future tightening of the generation guard could turn the normal
+    path into refusals with a fully green suite.
+    """
+    errors: list[Exception] = []
+    release = threading.Event()
+    connecting = threading.Event()
+
+    class Slow(FakeWs):
+        async def connect(self):
+            connecting.set()
+            while not release.is_set():  # a connect window wide enough to park inside
+                await asyncio.sleep(0.01)
+            self.connected = True
+
+    ws = Slow()
+    t = started(ws, lambda m: None, errors.append)
+    assert connecting.wait(3)
+
+    t.subscribe([("nse_fo", "49081")], "scrips")  # parks on connected.wait()
+    assert ws.calls == []  # nothing can be applied yet: the socket is not up
+
+    release.set()
+    assert _wait(lambda: ws.calls == [("subscribe_scrips", [("nse_fo", "49081")])]), (
+        f"parked subscription was never applied; calls={ws.calls}, errors={errors}"
+    )
+    assert errors == [], f"the normal path was refused instead of applied: {errors}"
+    assert t.is_running()
+
+
 def test_submitted_work_is_dropped_after_a_generation_change(monkeypatch):
     """Work already queued on a run's loop must not execute once that run stopped being current."""
     monkeypatch.setattr("algo_trading.broker.sfeed_thread._JOIN_TIMEOUT_S", 0.2)

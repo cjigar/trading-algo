@@ -8,10 +8,12 @@ hands every message to a *sync* callback. Async is confined here: callers only s
 Health contract: ``is_running()`` means "connecting or delivering" -- it must NOT be read as
 "the feed is up". ``start()`` returns, and ``is_running()`` reports True, as soon as the bridge
 loop is up: that is *before* ``connect()`` is attempted, and with the installed SDK the connect
-window can last well over a minute (a 10s socket open timeout per attempt x
-``max_connect_retries`` + 1 attempts, then ``_authenticate``, which waits up to 10s for a frame
-and retries that up to ten times, i.e. ~100s on its own) -- all of it with the bridge "running"
-and nothing delivered.
+window realistically runs to about a minute -- ``max_connect_retries`` + 1 = 4 socket opens at
+the ``websockets`` default 10s open timeout, spaced by 3 x ``reconnect_delay`` = 15s, is 55s,
+then ``_authenticate`` waits up to 10s for its response frame. (``_authenticate`` retries that
+10s wait up to ten times, but only when a *binary* frame arrives instead, so the ~100s ceiling
+needs an adversarial server; a silent one costs 10s.) All of it with the bridge "running" and
+nothing delivered.
 Staleness is the consumer's problem (the coordinator wires ``live_feed.is_stale()``); never treat
 ``is_running()`` as evidence that ticks are arriving.
 
@@ -36,9 +38,14 @@ THREADING (the consumer owns all synchronisation):
 - ``subscribe``/``submit`` pin the run they resolved and schedule onto *that* run's loop. If the
   bridge restarts in between, the work is dropped and reported instead of being applied to the
   departing generation's websocket (which would leave the new run healthy and unsubscribed).
-  Pinned work re-checks the generation after EVERY suspension point, not just at task entry: the
-  normal subscribe parks on the connect window, which is long enough to span a whole restart, and
-  a departing run publishes ``connected`` and then awaits before it clears its ``ws``.
+  ``subscribe``'s own coroutine re-checks the generation after its ONE suspension point
+  (``connected.wait()``) as well as at entry, because the normal subscribe parks on the connect
+  window -- long enough to span a whole restart -- and a departing run publishes ``connected``
+  and then awaits before it clears its ``ws``.
+  ``submit`` is different: its wrapper guards the generation only at task ENTRY. A coroutine the
+  caller submits may await anything it likes, and nothing re-checks the generation across those
+  awaits, so a caller whose coroutine suspends must either keep it single-await or re-check the
+  generation itself (see ``submit``'s docstring).
 """
 
 from __future__ import annotations
@@ -149,7 +156,11 @@ class SFeedThread:
         return run is not None and run.live()
 
     def submit(self, coro_factory: Callable[[], Coroutine[Any, Any, Any]]) -> None:
-        """Fire-and-forget: run ``coro_factory()`` on the bridge loop. Errors go to ``on_error``."""
+        """Fire-and-forget: run ``coro_factory()`` on the bridge loop. Errors go to ``on_error``.
+
+        The generation is checked at task entry only; the submitted coroutine's own awaits are
+        NOT guarded. Keep it single-await, or re-check the generation inside it.
+        """
         run = self._current
         if run is None:
             self._report(RuntimeError("sfeed bridge not running; submitted coroutine dropped"))
@@ -167,10 +178,13 @@ class SFeedThread:
         # The coroutine is created on the loop thread, so a loop that closes underneath us can
         # never leave an un-awaited coroutine object behind.
         async def _pinned() -> None:  # distinct from self._run, the thread target
-            if self._current is not run:
-                # Restarted between submission and execution: this run's websocket is on its way
-                # out, so applying the work here would succeed against nothing.
-                raise RuntimeError("sfeed bridge restarted; submitted coroutine not applied")
+            if self._current is not run or not run.live():
+                # Stopped or restarted between submission and execution: this run's websocket is
+                # on its way out, so applying the work here would succeed against nothing. Both
+                # halves are checked, exactly as in subscribe's ``_do``.
+                raise RuntimeError(
+                    "sfeed bridge stopped or restarted; submitted coroutine not applied"
+                )
             await coro_factory()
 
         coro = _pinned()
