@@ -218,6 +218,152 @@ def test_subscribe_racing_failed_connect_reports_not_silent(started):
     assert any(isinstance(e, RuntimeError) for e in errors)
 
 
+def test_failed_connect_closes_the_half_open_socket(started):
+    """The SDK's connect() opens the socket and *then* authenticates: an auth failure leaves a
+    live connection the bridge must close, or every restart leaks an fd and a feed session."""
+    errors: list[Exception] = []
+
+    class HalfOpen(FakeWs):
+        async def connect(self):
+            self.connected = True  # socket is open
+            raise ConnectionError("auth failed after handshake")
+
+    ws = HalfOpen()
+    t = started(ws, lambda m: None, errors.append)
+    assert _wait(lambda: not t.is_running())
+    assert _wait(lambda: not t._thread.is_alive())
+    assert ws.closed, "half-open socket leaked: nothing can close it once the loop is gone"
+    assert any(isinstance(e, ConnectionError) for e in errors)
+
+
+def test_is_running_is_true_during_the_connect_window(started):
+    """Documents the health contract: is_running() means 'connecting or delivering', never
+    'feed up'. start() returns before connect() completes."""
+    connecting = threading.Event()
+
+    class Slow(FakeWs):
+        async def connect(self):
+            connecting.set()
+            await asyncio.sleep(0.3)
+            self.connected = True
+
+    ws = Slow()
+    t = started(ws, lambda m: None, lambda e: None)
+    assert connecting.wait(3)
+    assert t.is_running()  # ... while no connection exists yet and no tick can arrive
+    assert not ws.connected
+
+
+def test_subscribe_does_not_apply_to_a_departing_run(monkeypatch):
+    """A restart between resolving the run and submitting must not land the subscription on the
+    old run's websocket while the new run reports healthy with nothing subscribed."""
+    monkeypatch.setattr("algo_trading.broker.sfeed_thread._JOIN_TIMEOUT_S", 0.2)
+    errors: list[Exception] = []
+
+    class Wedged(FakeWs):
+        async def close(self):
+            await asyncio.sleep(1.0)  # run A lingers with its ws still set
+            self.closed = True
+
+    ws_a, ws_b = Wedged(), FakeWs()
+    wss = iter([ws_a, ws_b])
+    t = SFeedThread(lambda: next(wss), lambda m: None, errors.append)
+    t.start()
+    assert _wait(lambda: ws_a.connected)
+    old = t._thread
+
+    # Restart from another caller, in the window between run resolution and submission.
+    from neo_api_client import WsToken as RealWsToken
+
+    restarted: list[int] = []
+
+    def hooked_token(segment, token):
+        if not restarted:
+            restarted.append(1)
+            t.stop()  # wedged in close(): times out, run A still alive with its ws
+            t.start()  # run B is now the current generation
+        return RealWsToken(segment, token)
+
+    monkeypatch.setattr("algo_trading.broker.sfeed_thread.WsToken", hooked_token)
+    try:
+        t.subscribe([("nse_cm", "11536")], "scrips")
+        assert _wait(lambda: any("submitted coroutine" in str(e) for e in errors)), (
+            "generation change was applied silently instead of being reported"
+        )
+        time.sleep(0.2)
+        assert ws_a.calls == [], "subscription landed on the departing run's websocket"
+        assert ws_b.calls == []  # not silently re-aimed either; the caller was told instead
+    finally:
+        t.stop()
+        old.join(3)
+        assert not old.is_alive()
+
+
+def test_submitted_work_is_dropped_after_a_generation_change(monkeypatch):
+    """Work already queued on a run's loop must not execute once that run stopped being current."""
+    monkeypatch.setattr("algo_trading.broker.sfeed_thread._JOIN_TIMEOUT_S", 0.2)
+    errors: list[Exception] = []
+    ran: list[int] = []
+    entered = threading.Event()
+
+    def on_message(_m):
+        entered.set()
+        time.sleep(0.5)  # blocks the bridge loop so submitted work stays queued
+
+    wss = iter([FakeWs(messages=[1]), FakeWs()])
+    t = SFeedThread(lambda: next(wss), on_message, errors.append)
+    t.start()
+    assert entered.wait(3)
+    old = t._thread
+
+    async def work():
+        ran.append(1)
+
+    t.submit(lambda: work())  # queued on run A's blocked loop
+    t.stop()  # cannot join a blocked loop: times out, run A still alive
+    t.start()  # run B becomes current while A's queue still holds the work
+    try:
+        assert _wait(lambda: any("restarted" in str(e) for e in errors))
+        assert ran == []
+    finally:
+        t.stop()
+        old.join(3)
+        assert not old.is_alive()
+
+
+def test_stop_racing_start_leaves_a_live_run(monkeypatch):
+    """stop() must publish its sticky flag under the lock: otherwise a concurrent start() sees a
+    live run with no stop pending, no-ops, and the bridge ends up dead with zero errors."""
+    errors: list[Exception] = []
+    at_request_stop = threading.Event()
+
+    class Hooked(SFeedThread):
+        def _request_stop(self, run):
+            at_request_stop.set()
+            time.sleep(0.3)  # window for a concurrent start() to interleave
+            super()._request_stop(run)
+
+    wss = iter([FakeWs(), FakeWs()])
+    t = Hooked(lambda: next(wss), lambda m: None, errors.append)
+    t.start()
+    old = t._thread
+    assert _wait(lambda: t.is_running())
+
+    starter = threading.Thread(target=t.start, name="racing-start")
+    stopper = threading.Thread(target=t.stop, name="stopper")
+    stopper.start()
+    assert at_request_stop.wait(3)
+    starter.start()
+    starter.join(5)
+    stopper.join(5)
+    try:
+        assert _wait(lambda: t.is_running()), "start() was lost: bridge dead, nothing reported"
+        assert t._thread is not old
+    finally:
+        t.stop()
+        old.join(3)
+
+
 def test_subscribe_from_sync_side_reaches_fake(started):
     ws = FakeWs()
     t = started(ws, lambda m: None, lambda e: None)

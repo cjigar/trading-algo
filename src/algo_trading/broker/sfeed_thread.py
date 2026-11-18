@@ -5,12 +5,20 @@ runs a private asyncio event loop in a daemon thread, drains the websocket's asy
 hands every message to a *sync* callback. Async is confined here: callers only see ``start`` /
 ``stop`` / ``subscribe`` / ``submit``.
 
-Health contract: ``is_running()`` is True only while the bridge can deliver. Every way the feed can
-die ends the thread (so ``is_running()`` turns False) *and* reports through ``on_error`` first:
-a failed ``connect()``, and the SDK's iterator ending normally (``StopAsyncIteration`` is the SDK's
-terminal "reconnection exhausted / closed" signal, not an exception). Restart policy belongs to the
-caller; the SDK handles socket-level reconnects itself. ``subscribe()`` on a bridge that is not
-running raises. A drain *exception* is terminal too (reported, then the thread exits); only an exception in the
+Health contract: ``is_running()`` means "connecting or delivering" -- it must NOT be read as
+"the feed is up". ``start()`` returns, and ``is_running()`` reports True, as soon as the bridge
+loop is up: that is *before* ``connect()`` is attempted, and with the installed SDK the connect
+window can last tens of seconds (a 10s socket open timeout per attempt x ``max_connect_retries``,
+plus a 10s authentication wait), during which the bridge is "running" and has delivered nothing.
+Staleness is the consumer's problem (the coordinator wires ``live_feed.is_stale()``); never treat
+``is_running()`` as evidence that ticks are arriving.
+
+What ``is_running()`` does guarantee is the negative: every way the feed can die ends the thread
+(so ``is_running()`` turns False) *and* reports through ``on_error`` first: a failed ``connect()``,
+and the SDK's iterator ending normally (``StopAsyncIteration`` is the SDK's terminal "reconnection
+exhausted / closed" signal, not an exception). Restart policy belongs to the caller; the SDK
+handles socket-level reconnects itself. ``subscribe()`` on a bridge that is not running raises.
+A drain *exception* is terminal too (reported, then the thread exits); only an exception in the
 ``on_message`` callback is contained and the feed continues.
 
 THREADING (the consumer owns all synchronisation):
@@ -23,6 +31,9 @@ THREADING (the consumer owns all synchronisation):
 - Each ``start()`` is an independent run with its own thread, loop and websocket; a departing run
   never touches a newer run's state. ``stop()`` blocks up to ``_JOIN_TIMEOUT_S`` (worst-case stall
   at the call site) and reports a wedged bridge through ``on_error``.
+- ``subscribe``/``submit`` pin the run they resolved and schedule onto *that* run's loop. If the
+  bridge restarts in between, the work is dropped and reported instead of being applied to the
+  departing generation's websocket (which would leave the new run healthy and unsubscribed).
 """
 
 from __future__ import annotations
@@ -70,6 +81,10 @@ class _Run:
     def alive(self) -> bool:
         return self.thread is not None and self.thread.is_alive()
 
+    def live(self) -> bool:
+        """This run can still deliver. Asks only about itself, never which run is current."""
+        return self.alive() and not self.stop_requested.is_set()
+
 
 class SFeedThread:
     def __init__(
@@ -112,9 +127,11 @@ class SFeedThread:
     def stop(self) -> None:
         with self._lock:
             run = self._current
-        if run is None:
-            return
-        self._request_stop(run)
+            if run is None:
+                return
+            # Inside the lock: a start() that races us must never see a live run with no stop
+            # pending (it would no-op onto a run that then dies, silently and with no error).
+            self._request_stop(run)
         thread = run.thread
         if thread is None or thread is threading.current_thread():
             return  # called from a bridge callback: cannot join ourselves
@@ -124,22 +141,34 @@ class SFeedThread:
 
     def is_running(self) -> bool:
         run = self._current
-        return run is not None and run.alive() and not run.stop_requested.is_set()
+        return run is not None and run.live()
 
     def submit(self, coro_factory: Callable[[], Coroutine[Any, Any, Any]]) -> None:
         """Fire-and-forget: run ``coro_factory()`` on the bridge loop. Errors go to ``on_error``."""
         run = self._current
-        loop = run.loop if run else None
-        if run is None or not self.is_running() or loop is None or loop.is_closed():
+        if run is None:
+            self._report(RuntimeError("sfeed bridge not running; submitted coroutine dropped"))
+            return
+        self._submit_to(run, coro_factory)
+
+    def _submit_to(self, run: _Run, coro_factory: Callable[[], Coroutine[Any, Any, Any]]) -> None:
+        """Run ``coro_factory()`` on *this* run's loop. The caller resolves the run once and passes
+        it here, so liveness check, target loop and the work itself all refer to one generation."""
+        loop = run.loop
+        if not run.live() or loop is None or loop.is_closed():
             self._report(RuntimeError("sfeed bridge not running; submitted coroutine dropped"))
             return
 
         # The coroutine is created on the loop thread, so a loop that closes underneath us can
         # never leave an un-awaited coroutine object behind.
-        async def _run() -> None:
+        async def _pinned() -> None:  # distinct from self._run, the thread target
+            if self._current is not run:
+                # Restarted between submission and execution: this run's websocket is on its way
+                # out, so applying the work here would succeed against nothing.
+                raise RuntimeError("sfeed bridge restarted; submitted coroutine not applied")
             await coro_factory()
 
-        coro = _run()
+        coro = _pinned()
         try:
             fut: Future = asyncio.run_coroutine_threadsafe(coro, loop)
         except RuntimeError:
@@ -156,8 +185,11 @@ class SFeedThread:
             )
         if intent in _NO_TOKEN_INTENTS and tokens:
             raise ValueError(f"intent {intent!r} takes no tokens")
+        # Resolve the generation ONCE: everything below (liveness, target loop, the ws the
+        # closure dereferences) must be the same run, or a restart can land this subscription on
+        # the departing run's socket while the new run reports healthy and unsubscribed.
         run = self._current
-        if run is None or not self.is_running():
+        if run is None or not run.live():
             # Raise rather than no-op: a caller must never believe it subscribed when it did not.
             raise RuntimeError("sfeed bridge is not running; cannot subscribe")
         ws_tokens = [WsToken(seg, tok) for seg, tok in tokens]
@@ -173,7 +205,7 @@ class SFeedThread:
             else:
                 await fn(ws_tokens)
 
-        self.submit(_do)
+        self._submit_to(run, _do)
 
     # ------------------------------------------------------------------ internals
     def _report(self, exc: Exception) -> None:
@@ -243,9 +275,12 @@ class SFeedThread:
                 drain.cancel()
                 await asyncio.gather(drain, return_exceptions=True)
             await self._cancel_others()
-            if run.ws is not None:
+            # Close the LOCAL ws, not run.ws: the SDK's connect() opens the socket before it
+            # authenticates, so a failed connect leaves a live connection that run.ws never saw.
+            # Nothing else can close it once this thread and loop are gone.
+            if ws is not None:
                 try:
-                    await run.ws.close()
+                    await ws.close()
                 except Exception as exc:  # noqa: BLE001
                     self._report(exc)
             run.ws = None  # this run's own state only; never a newer generation's
