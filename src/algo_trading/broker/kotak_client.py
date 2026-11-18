@@ -18,8 +18,10 @@ live response shape differs.
 
 from __future__ import annotations
 
-from decimal import Decimal
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any
+from zoneinfo import ZoneInfo
 
 # neo_api_client.TimeoutError shadows the builtin: aliased here, and the builtin is never
 # caught by bare name in this module.
@@ -61,7 +63,7 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 from algo_trading.broker.base import AuthError, BrokerError, OrderRejected
 from algo_trading.broker.ratelimit import RateLimiter
 from algo_trading.config.settings import Settings
-from algo_trading.domain.models import OrderRequest
+from algo_trading.domain.models import Candle, OrderRequest
 from algo_trading.observability.logging import get_logger
 
 log = get_logger("broker.kotak")
@@ -222,6 +224,49 @@ class KotakClient:
     def trade_report(self) -> list[dict]:
         return self._as_list(self._call("trade_report"))
 
+    def historical_candles(
+        self,
+        symbol: str,
+        neosymbol: str,
+        interval: str,
+        timeframe_minutes: int,
+        from_date: str,
+        to_date: str,
+        closed_before: datetime,
+    ) -> list[Candle]:
+        """CLOSED candles from ``NeoAPI.historical_data``, oldest -> newest. A READ, so it goes
+        through ``_call`` (bounded timeout, status classification, full retry).
+
+        Only candles whose end is <= ``closed_before`` are returned (the in-progress one is not a
+        candle yet). Rows that cannot be read as a complete, positive-priced OHLC are dropped, never
+        zero-filled; an error payload raises ``BrokerError`` so the caller degrades to cold start.
+        Starts/ends come back tz-aware IST (like ``CandleBuilder``); the repository normalises to the
+        schema's naive UTC on write -- do not store these directly.
+        """
+        resp = self._call(
+            "historical_data", neosymbol=neosymbol, interval=interval,
+            from_date=from_date, to_date=to_date,
+        )
+        if isinstance(resp, dict):
+            err = resp.get("Error") or resp.get("error") or resp.get("errMsg") or resp.get("fault")
+            if err:
+                raise BrokerError(f"historical_data error: {err}", retryable=False)
+        rows = self._as_list_strict(resp)
+        step = timedelta(minutes=timeframe_minutes)
+        out: dict[datetime, Candle] = {}
+        for row in rows:
+            candle = _parse_history_row(row, symbol, step)
+            if candle is not None and candle.end <= closed_before:
+                out[candle.start] = candle
+        return [out[k] for k in sorted(out)]
+
+    @staticmethod
+    def _as_list_strict(resp: Any) -> list:
+        """The candle rows of a historical_data response, or [] for any other shape."""
+        if isinstance(resp, dict):
+            resp = resp.get("data", resp.get("candles"))
+        return resp if isinstance(resp, list) else []
+
     def quotes(self, tokens: list[tuple[str, str]]) -> dict[str, Decimal]:
         """Batched REST LTP lookup — one call for every token.
 
@@ -354,6 +399,52 @@ class KotakClient:
             message = str(err or resp)
             retryable = any(frag in message.lower() for frag in _RETRYABLE_FRAGMENTS)
             raise OrderRejected(message, retryable=retryable)
+
+
+_IST = ZoneInfo("Asia/Kolkata")
+_ROW_FIELDS = {
+    "time": ("time", "datetime", "timestamp", "date", "t"),
+    "open": ("open", "o"), "high": ("high", "h"), "low": ("low", "l"),
+    "close": ("close", "c"), "volume": ("volume", "vol", "v"),
+}
+
+
+def _parse_history_time(raw: Any) -> datetime | None:
+    """A historical row's start time as tz-aware IST. Epoch seconds/ms are absolute; a naive string
+    is read as IST wall-clock (the exchange's clock). NOTE: the live response shape has not been
+    verified against the real backend -- this is deliberately tolerant and drops what it can't read."""
+    try:
+        if isinstance(raw, bool):
+            return None
+        if isinstance(raw, (int, float)) or (isinstance(raw, str) and raw.strip().isdigit()):
+            n = float(raw)
+            return datetime.fromtimestamp(n / 1000 if n > 1e11 else n, _IST)
+        if isinstance(raw, str):
+            dt = datetime.fromisoformat(raw.strip())
+            return dt.astimezone(_IST) if dt.tzinfo is not None else dt.replace(tzinfo=_IST)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return None
+
+
+def _parse_history_row(row: Any, symbol: str, step: timedelta) -> Candle | None:
+    if isinstance(row, (list, tuple)) and len(row) >= 5:
+        vals = dict(zip(("time", "open", "high", "low", "close", "volume"), row, strict=False))
+    elif isinstance(row, dict):
+        vals = {k: next((row[a] for a in aliases if a in row), None) for k, aliases in _ROW_FIELDS.items()}
+    else:
+        return None
+    start = _parse_history_time(vals.get("time"))
+    if start is None:
+        return None
+    try:
+        o, h, lo, c = (Decimal(str(vals[k])) for k in ("open", "high", "low", "close"))
+        vol = Decimal(str(vals["volume"])) if vals.get("volume") not in (None, "") else Decimal(0)
+    except (InvalidOperation, KeyError, TypeError):
+        return None
+    if not all(x.is_finite() and x > 0 for x in (o, h, lo, c)) or not vol.is_finite() or vol < 0:
+        return None
+    return Candle(symbol=symbol, start=start, end=start + step, open=o, high=h, low=lo, close=c, volume=vol)
 
 
 def _fmt(value: object) -> str:

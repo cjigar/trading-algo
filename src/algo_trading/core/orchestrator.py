@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import threading
 import time
-from datetime import UTC, date
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from algo_trading.broker.base import BrokerClient
 from algo_trading.broker.report_normalize import normalize_position_row
@@ -48,6 +49,12 @@ log = get_logger("core.orchestrator")
 
 class LiveModeNotArmedError(RuntimeError):
     """Raised when live mode is requested without the explicit confirmation."""
+
+
+_IST = ZoneInfo("Asia/Kolkata")
+_HISTORY_INTERVALS = {1: "1min", 3: "3min", 5: "5min", 10: "10min", 15: "15min", 30: "30min", 60: "60min"}
+_INDEX_SEGMENT = {Underlying.NIFTY: "nse_cm", Underlying.BANKNIFTY: "nse_cm", Underlying.SENSEX: "bse_cm"}
+_BACKFILL_LOOKBACK_DAYS = 5
 
 
 def _underlying_symbol(underlying: Underlying) -> str:
@@ -583,6 +590,46 @@ class Orchestrator:
                     self._repo.upsert_nifty_candle(u.value, tf, closed)
             except Exception:  # noqa: BLE001 - indicator persistence must not stall the pipeline
                 log.exception("indicator_candle_persist_failed", underlying=u.value, tf=tf)
+
+    def backfill_candles(self, underlying: Underlying, timeframe_minutes: int, lookback: int) -> int:
+        """Seed the indicator candle store from ``NeoAPI.historical_data`` so the indicators are not
+        cold after a restart. ``lookback`` is in calendar days. Returns the closed candles offered
+        to the store (already-stored ones are no-ops via ``upsert_nifty_candle``'s idempotency).
+
+        Never raises and never blocks startup on failure: any problem (no client, no index token,
+        unsupported interval, broker/network error, unreadable response) logs and returns 0 -- the
+        existing cold-start behaviour. A READ only; no order is touched. Candle times are stored
+        naive UTC by the repository; nothing tz-aware is persisted from here."""
+        interval = _HISTORY_INTERVALS.get(timeframe_minutes)
+        token = self._settings.index_token_for(underlying)
+        segment = _INDEX_SEGMENT.get(underlying)
+        if self._neo_client is None or interval is None or not token or segment is None:
+            return 0
+        try:
+            from algo_trading.broker.kotak_client import KotakClient
+
+            client = self._broker if isinstance(self._broker, KotakClient) else KotakClient(
+                self._settings, neo_client=self._neo_client
+            )
+            now = datetime.now(_IST)
+            candles = client.historical_candles(
+                _underlying_symbol(underlying), f"{segment}|{token}", interval, timeframe_minutes,
+                from_date=(now - timedelta(days=lookback)).date().isoformat(),
+                to_date=now.date().isoformat(), closed_before=now,
+            )
+            for candle in candles:
+                self._repo.upsert_nifty_candle(underlying.value, timeframe_minutes, candle)
+        except Exception:  # noqa: BLE001 - history is an optimisation; degrade to a cold start
+            log.exception("candle_backfill_failed", underlying=underlying.value, tf=timeframe_minutes)
+            return 0
+        log.info("candle_backfill", underlying=underlying.value, tf=timeframe_minutes, candles=len(candles))
+        return len(candles)
+
+    def backfill_indicator_candles(self) -> int:
+        """Backfill every configured indicator timeframe (see :meth:`backfill_candles`)."""
+        return sum(
+            self.backfill_candles(u, tf, _BACKFILL_LOOKBACK_DAYS) for (u, tf) in self._indicator_builders
+        )
 
     def evaluate_oi(self, now: Any = None) -> None:
         """Run each underlying's OI strategy once (called on a timer). No-op outside OI mode /

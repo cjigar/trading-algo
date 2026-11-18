@@ -100,6 +100,9 @@ def main() -> None:
         log.info("boot_idle", reason="outside trading window; awaiting market_open")
     # Attach the live Kotak websocket feeds (no-op in paper mode without an authenticated client).
     orch.attach_live_feeds()
+    # Warm the indicator candles from broker history so a restart is not cold. Never raises and
+    # never blocks the loop from starting (a failure just leaves the cold-start behaviour).
+    orch.backfill_indicator_candles()
 
     # Two-way Telegram control (/clear -> flatten, /stop -> stop). No-op unless explicitly enabled;
     # honours only the operator's chat id. Enqueues the same control commands the dashboard buttons
