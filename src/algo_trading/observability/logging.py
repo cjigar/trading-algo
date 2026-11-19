@@ -19,12 +19,49 @@ from typing import Any
 import structlog
 
 # Keys whose values must always be redacted regardless of content.
-_SENSITIVE_KEY_RE = re.compile(
-    r"(consumer_key|consumer_secret|mpin|totp|password|access_token|trade_token|"
-    r"view_token|session|secret|mobile|ucc|auth)",
-    re.IGNORECASE,
-)
+#
+# Matched on WHOLE, separator-delimited components of the key -- never on substrings. A
+# substring matcher blanked `success` (for `ucc`) and `author`/`authored_by` (for `auth`), and
+# earlier `order_side` (for `sid`, which is why `sid` had to be dropped from the pattern
+# altogether). On a supervised day the logs are the only instrument there is, so a redactor that
+# blanks `success` damages the very channel being watched -- and this family has bitten twice.
+#
+# Single components that are a secret wherever they appear. Deliberately NOT `token`: bare
+# `token`-suffixed keys such as `instrument_token` and `exit_token` appear in nearly every line,
+# and the token-shaped secrets are all spelled out in _SENSITIVE_KEYS below.
+_SENSITIVE_PARTS = frozenset({
+    "mpin", "totp", "otp", "password", "passwd", "pwd", "secret", "mobile", "ucc", "auth",
+    "authorization", "jwt", "sid", "session",
+})
+# Multi-component names, matched against the whole key or any run of consecutive components, so
+# `broker_access_token` and `kotak_consumer_key` are covered without `token` or `key` alone being.
+_SENSITIVE_KEYS = frozenset({
+    "consumer_key", "consumer_secret", "access_token", "trade_token", "view_token",
+    "session_token", "session_id", "refresh_token", "api_key", "api_secret", "neo_fin_key",
+    "auth_token", "bearer_token", "hs_server_id",
+})
+_KEY_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _REDACTED = "***REDACTED***"
+
+
+@functools.lru_cache(maxsize=2048)
+def _is_sensitive_key(key: str) -> bool:
+    """Does this log key NAME a secret? Whole components only, never substrings.
+
+    Cached because it runs for every key of every log line, while the set of key names any
+    process actually logs is small and fixed.
+    """
+    parts = [p for p in _KEY_SPLIT_RE.split(key.lower()) if p]
+    if not parts:
+        return False
+    if any(p in _SENSITIVE_PARTS for p in parts):
+        return True
+    # any run of consecutive components, e.g. broker_access_token -> "access_token"
+    return any(
+        "_".join(parts[i:j]) in _SENSITIVE_KEYS
+        for i in range(len(parts))
+        for j in range(i + 1, len(parts) + 1)
+    )
 
 # Extra literal secret values registered at runtime (e.g. actual token strings) to scrub
 # even when they appear embedded in a free-form message.
@@ -42,7 +79,7 @@ def _redact_processor(
     _logger: Any, _method: str, event_dict: MutableMapping[str, Any]
 ) -> MutableMapping[str, Any]:
     for key in list(event_dict.keys()):
-        if _SENSITIVE_KEY_RE.search(key):
+        if _is_sensitive_key(key):
             event_dict[key] = _REDACTED
     if _registered_secrets:
         for key, val in event_dict.items():

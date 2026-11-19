@@ -219,17 +219,20 @@ def test_unconfirmed_submit_log_keys_are_not_masked_in_production():
     step with that test; this one only explains WHY the name is what it is.
 
     It is also a PROXY. The masker that fires in production is the SDK's own scrubber (it renders
-    ``***``), while this asserts our mirror regexes. They agree on "sid" today, which is what
-    makes the proxy sound -- if they diverge, this test keeps passing while the log file changes.
+    ``***``), while this asserts our own matcher beside it. They NO LONGER agree on "sid": the
+    SDK still matches it as a substring (so ``side``/``order_side`` are masked in its output, and
+    that is still why the field is named ``txn_type``), while ours now matches whole
+    separator-delimited components only, because substring matching was blanking ``success`` and
+    ``author``. Both halves are asserted here, so the divergence is pinned rather than assumed.
     """
-    from algo_trading.observability.logging import _SDK_SENSITIVE_KEY_RE, _SENSITIVE_KEY_RE
+    from algo_trading.observability.logging import _SDK_SENSITIVE_KEY_RE, _is_sensitive_key
 
     for key in ("txn_type", "client_tag", "trading_symbol", "instrument_token", "matched_column",
                 "broker_order_id", "broker_order_ids", "submitted_at", "report_rows",
                 "tag_columns", "unreadable_rows", "quantity", "outcome", "row_tag", "filled",
                 "states", "pending", "is_exit", "matched_by", "window_order_ids", "tag_order_id"):
         assert not _SDK_SENSITIVE_KEY_RE.search(key), key
-        assert not _SENSITIVE_KEY_RE.search(key), key
+        assert not _is_sensitive_key(key), key
 
 
 def test_side_and_order_side_really_are_masked():
