@@ -365,6 +365,7 @@ NAIVE_UTC_ANCHORS = {
     ("index_spots", "updated_at"),
     ("index_spots", "fut_updated_at"),
     ("live_quotes", "timestamp"),
+    ("chain_health", "updated_at"),
 }
 
 

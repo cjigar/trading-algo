@@ -34,6 +34,7 @@ from algo_trading.persistence.db import (
     BrokerOrderRow,
     BrokerPositionRow,
     BrokerTradeRow,
+    ChainHealthRow,
     ControlCommandRow,
     IndexSpotRow,
     LiveQuoteRow,
@@ -960,6 +961,41 @@ class Repository:
                 row.updated_at = datetime.utcnow()
             session.add(row)
             session.commit()
+
+    # -- Chain health (loop -> dashboard) ----------------------------------------------
+
+    def upsert_chain_health(self, health: dict, trading_day: date | None = None) -> None:
+        """Publish the loop's chain-health counters for the dashboard. Replaces, never appends."""
+        day = _today_str(trading_day)
+        with Session(self._engine) as session:
+            row = session.get(ChainHealthRow, day)
+            payload = json.dumps(health, default=str)
+            if row is None:
+                row = ChainHealthRow(trading_day=day, payload=payload)
+            else:
+                row.payload = payload
+                row.updated_at = datetime.utcnow()
+            session.add(row)
+            session.commit()
+
+    def chain_health(self, trading_day: date | None = None) -> dict:
+        """The last published chain-health counters, or ``{}`` when the loop has published none.
+
+        Empty means "nothing has been reported", which the panel must render as unknown rather
+        than as healthy -- an absent signal is the failure mode this branch exists to remove.
+        """
+        with Session(self._engine) as session:
+            row = session.get(ChainHealthRow, _today_str(trading_day))
+        if row is None or not row.payload:
+            return {}
+        try:
+            got = json.loads(row.payload)
+        except ValueError:
+            log.warning("chain_health_payload_unreadable", trading_day=row.trading_day,
+                        detail="the stored chain-health payload is not valid JSON; the panel "
+                               "shows nothing rather than stale counters")
+            return {}
+        return got if isinstance(got, dict) else {}
 
     # -- Control commands (dashboard -> orchestrator) ----------------------------------
 

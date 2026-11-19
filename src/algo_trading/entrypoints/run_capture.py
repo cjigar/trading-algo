@@ -83,6 +83,7 @@ def capture_cycle(orch, *, elapsed: float, refresh_every: float, step: float) ->
             log.exception("chain_refresh_failed")
     try:
         orch.write_index_spots()  # NIFTY/SENSEX spot + prev close for the dashboard ticker
+        orch.write_chain_health()  # ...and the counters that say whether that spot is real
     except Exception:  # noqa: BLE001
         log.exception("index_spot_publish_failed")
     return elapsed

@@ -223,6 +223,9 @@ def main() -> None:
                     orch.write_index_spots()  # live NIFTY/SENSEX spot for the dashboard ticker
                 except Exception:  # noqa: BLE001
                     log.exception("index_spot_publish_failed")
+                # The chain counters alongside the ticker they explain: a frozen spot and
+                # "refresh_failures: 3" have to be readable in the same breath.
+                orch.write_chain_health()
                 since_pnl = 0
             since_broker += 1
             if since_broker >= broker_every:

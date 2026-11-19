@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -34,6 +35,12 @@ class StateOut(BaseModel):
     active_underlying: str | None  # the OI underlying that trades today (SENSEX Wed/Thu, NIFTY else)
     oi_underlyings: list[str]
     spots: list[IndexSpotOut] = []  # live NIFTY/SENSEX spot for the rate ticker
+    # Per underlying, the loop's own answer to "is the chain actually working?": oi_source,
+    # refresh_failures(_total), band_covered, coverage_blocks(_total), band_drift_fallbacks, and
+    # the chain spot with its age. spot_age_s matters most -- that spot is the only ATM input in
+    # the system, and the rate ticker beside it cannot distinguish a live level from a held one.
+    # An EMPTY mapping means the loop has published nothing: unknown, not healthy.
+    chain_health: dict[str, dict[str, Any]] = {}
 
 
 class SymbolPnLOut(BaseModel):
@@ -203,6 +210,7 @@ def state_out(settings: Settings, s: DashboardState) -> StateOut:
         active_underlying=active.value if active else None,
         oi_underlyings=[u.value for u in settings.oi_underlyings],
         spots=[_spot_out(row, max_age, s.prev_index_closes.get(row.underlying)) for row in s.spots],
+        chain_health=s.chain_health,
     )
 
 

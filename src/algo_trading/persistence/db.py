@@ -203,6 +203,25 @@ class AlgoStateRow(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
 
+class ChainHealthRow(SQLModel, table=True):
+    """The trading loop's own answer to "is the chain actually working?", for the dashboard.
+
+    Every counter the v3 migration added as that answer was log-only, while the one panel the
+    operator had (the rate ticker) could report an hour-old spot as live. The loop and the API
+    are separate processes over this database, so the counters have to be published to be read.
+
+    One row per trading day holding the whole ``Orchestrator.chain_health()`` mapping as JSON:
+    this is read wholesale by a health panel and never queried per field, and a JSON payload
+    means a new counter does not need a migration.
+    """
+
+    __tablename__ = "chain_health"
+
+    trading_day: str = Field(primary_key=True)
+    payload: str = ""  # json: {underlying: {counter: value}}
+    updated_at: datetime = Field(default_factory=datetime.utcnow)  # NAIVE UTC, like every column
+
+
 class ControlCommandRow(SQLModel, table=True):
     """Commands issued by the dashboard for the orchestrator to consume (start/stop/flatten)."""
 

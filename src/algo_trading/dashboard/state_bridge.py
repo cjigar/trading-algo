@@ -52,6 +52,9 @@ class DashboardState:
     prev_index_closes: dict = field(default_factory=dict)  # underlying -> prev trading day's close
     latest_pnl_snapshot: Decimal | None = None
     engine_pnl: EnginePnL | None = None
+    # The loop's own chain counters, as it last published them. Empty means it has published
+    # none, which the panel must render as UNKNOWN rather than as healthy.
+    chain_health: dict = field(default_factory=dict)
 
 
 class StateBridge:
@@ -82,6 +85,7 @@ class StateBridge:
             prev_index_closes=self._repo.prev_index_closes(),
             latest_pnl_snapshot=snapshot.total if snapshot else None,
             engine_pnl=_engine_pnl(snapshot),
+            chain_health=self._repo.chain_health(),
         )
 
     def _mark_to_market(self, tracker: PositionTracker) -> None:

@@ -1493,6 +1493,23 @@ class Orchestrator:
             }
         return out
 
+    def write_chain_health(self) -> None:
+        """Publish :meth:`chain_health` for the dashboard. Never raises.
+
+        The loop and the API are separate processes over the same database, so these counters
+        have to be WRITTEN to be readable: every one of them was log-only, and the single panel
+        the operator did have could report an hour-old spot as live. Wrapped because health
+        reporting is observability -- it must never be able to halt trading.
+        """
+        try:
+            self._repo.upsert_chain_health(self.chain_health())
+        except Exception:  # noqa: BLE001 - observability must not stop the loop
+            log.exception(
+                "chain_health_publish_failed",
+                detail="the dashboard's chain-health panel will show the previous reading, or "
+                       "nothing; the logs still carry these counters",
+            )
+
     def evaluate_oi(self, now: Any = None) -> None:
         """Run each underlying's OI strategy once (called on a timer). No-op outside OI mode /
         when halted. Each strategy self-gates to its own weekdays (NIFTY Fri/Mon/Tue, SENSEX
