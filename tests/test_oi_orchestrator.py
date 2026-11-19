@@ -946,6 +946,11 @@ def test_the_side_of_a_possibly_live_order_is_readable_in_the_logs(scrip, engine
 
     # The redactor masks any key containing "sid", so `side=` rendered as '***' -- the side of a
     # possibly-live order was unreadable in the very logs this change exists to produce.
+    #
+    # THIS is the test that guards the field names at their call sites: it fails with
+    # KeyError: 'txn_type' if they are reverted to `side=` OR renamed to `order_side=` (which
+    # contains "sid" too). The tests in test_sdk_logging.py explain the masking rule but pin only
+    # regex facts, so they pass under both reversions -- do not rely on them for this.
     broker = _AmbiguousBroker()
     orch = _ambiguous_orch(scrip, engine, broker)
     with capture_logs() as logs:
@@ -979,3 +984,97 @@ def test_reconcile_unknown_submits_is_callable_on_its_own(scrip, engine):
 
     broker.report_error = None
     assert orch.reconcile_unknown_submits() == {"NIFTY23200CE": "absent"}
+
+
+# -- Fix round 3: a mixed report turned a LIVE order into "proven absence" ------------------
+
+
+def test_an_unreadable_time_on_our_leg_holds_even_when_another_row_is_readable(scrip, engine):
+    # Round 2 fixed the per-row analogue of this for NORMALIZATION but not for TIME: a row whose
+    # ordDtTm cannot be parsed was dropped before instrument/side/quantity were looked at, while
+    # any OTHER readable row set evaluable=True. So our order live at the broker on an
+    # unreadable-time row + one unrelated readable row read as PROVEN ABSENCE and shorted again.
+    from structlog.testing import capture_logs
+
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    broker.report = [
+        # ours, still working, on a stamp _parse_ts cannot read (no seconds)
+        _live_row(qty=record.quantity, status="open", when="19-11-2026 14:32"),
+        # an unrelated leg, perfectly readable -> this is what used to "prove" the window
+        _live_row(symbol="NIFTY23100PE", token="23100PE", qty=record.quantity, status="complete",
+                  filled=record.quantity, when=_ist_stamp(record.submitted_at, minutes=1)),
+    ]
+    with capture_logs() as logs:
+        orch.refresh_broker_account()
+
+    events = {e["event"] for e in logs}
+    assert "unknown_submit_absent_at_broker" not in events
+    assert "unknown_submit_window_row_unreadable" in events
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1  # no second short on a leg the broker is still working
+
+
+def test_an_unreadable_time_on_someone_elses_leg_still_proves_absence(scrip, engine):
+    # The other half: only a row that could be OURS is evidence against absence. An unreadable
+    # stamp on an unrelated leg must not wedge us -- otherwise any junk row blocks the strategy.
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    broker.report = [
+        _live_row(symbol="NIFTY23100PE", token="23100PE", qty=record.quantity, when="garbage"),
+        _live_row(symbol="NIFTY23400CE", token="23400CE", qty=record.quantity,
+                  when=_ist_stamp(record.submitted_at, minutes=1)),
+    ]
+    orch.refresh_broker_account()
+    assert orch.risk.unknown_submits == {}
+
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 2
+
+
+def test_a_live_order_is_never_stamped_rejected_locally(scrip, engine):
+    # _close_unsent_order marked the local row REJECTED for an order that was actually open.
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    broker.report = [
+        _live_row(qty=record.quantity, status="open", when="19-11-2026 14:32"),
+        _live_row(symbol="NIFTY23100PE", token="23100PE", qty=record.quantity,
+                  when=_ist_stamp(record.submitted_at, minutes=1)),
+    ]
+    orch.refresh_broker_account()
+
+    states = {o.client_tag: o.state for o in orch.repo.open_orders()}
+    assert states.get(record.client_tag) is not None  # still open locally, not stamped REJECTED
+
+
+def test_a_reconciled_fill_carries_the_brokers_timestamp_not_the_reconcile_time(scrip, engine):
+    # The booking path round 2 created stamped the Trade with datetime.now(UTC), so the fill
+    # landed on the right trading day with an intraday time off by the reconcile lag.
+    from datetime import timedelta
+
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    filled_at = record.submitted_at + timedelta(minutes=1)
+    broker.report = [_live_row(qty=record.quantity, status="complete", filled=record.quantity,
+                               when=_ist_stamp(record.submitted_at, minutes=1),
+                               tag=record.client_tag)]
+    orch.refresh_broker_account()
+
+    trades = orch.repo.trades_for_day()
+    assert len(trades) == 1
+    assert trades[0].timestamp == filled_at.replace(microsecond=0)  # the broker's ordDtTm
+    assert trades[0].timestamp.tzinfo is None                       # naive UTC at the boundary

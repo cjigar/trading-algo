@@ -206,10 +206,21 @@ def test_leak_closed_in_process_that_never_calls_configure_logging(tmp_path) -> 
 def test_unconfirmed_submit_log_keys_are_not_masked_in_production():
     """The keys the unconfirmed-write events use must reach the log file unmasked.
 
-    ``structlog.testing.capture_logs`` bypasses the processor chain, so a test that only reads
-    captured events cannot see this: the scrubbers run in the real pipeline. The side of a
-    possibly-live order was rendered ``***`` in exactly the logs this mechanism exists to
-    produce, because every key containing "sid" is treated as a session id.
+    The side of a possibly-live order was rendered ``***`` in exactly the logs that mechanism
+    exists to produce, because every key containing "sid" is treated as a session id.
+
+    WHAT THIS TEST DOES AND DOES NOT GUARD -- read before trusting it:
+
+    It pins a REGEX FACT, not a call site. It passes unchanged whether the orchestrator logs
+    ``txn_type``, ``side`` or ``order_side``, so it cannot catch a regression on its own; it was
+    mutation-tested and both reversions pass here. The call sites are guarded by
+    ``tests/test_oi_orchestrator.py::test_the_side_of_a_possibly_live_order_is_readable_in_the_logs``
+    which fails with ``KeyError: 'txn_type'`` under either reversion. Keep the key list below in
+    step with that test; this one only explains WHY the name is what it is.
+
+    It is also a PROXY. The masker that fires in production is the SDK's own scrubber (it renders
+    ``***``), while this asserts our mirror regexes. They agree on "sid" today, which is what
+    makes the proxy sound -- if they diverge, this test keeps passing while the log file changes.
     """
     from algo_trading.observability.logging import _SDK_SENSITIVE_KEY_RE, _SENSITIVE_KEY_RE
 

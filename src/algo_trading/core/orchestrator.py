@@ -17,11 +17,16 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from algo_trading.broker.base import BrokerClient, OrderRejected
-from algo_trading.broker.order_feed import normalize_order_event
+from algo_trading.broker.order_feed import (
+    OrderTagRegistry,
+    UnattributedOrder,
+    normalize_order_event,
+)
 from algo_trading.broker.report_normalize import (
     normalize_position_row,
     order_row_identity,
     order_row_tag,
+    order_row_time_utc,
 )
 from algo_trading.config.secrets import KotakSecrets, load_secrets
 from algo_trading.config.settings import Settings, get_settings
@@ -781,7 +786,11 @@ class Orchestrator:
     ) -> str | None:
         """Settle a record against the row that echoed OUR tag. Definitive, when it can be read."""
         symbol = record.trading_symbol
-        event = normalize_order_event(row)
+        # Stamp the event with the BROKER's order time when it is readable. This event can be
+        # booked as a Trade, and the default is "now", which would record the reconcile time
+        # instead of when the order actually worked. order_row_time_utc returns naive UTC, the
+        # convention every persisted datetime here follows.
+        event = normalize_order_event(row, now=order_row_time_utc(row))
         if event is None:
             log.error("unknown_submit_row_unreadable", trading_symbol=symbol,
                       client_tag=record.client_tag,
@@ -843,6 +852,12 @@ class Orchestrator:
         or after the window opens. ``evaluable`` is False when no row carried a readable time at
         all -- that proves nothing, and is distinct from a readable window that found nothing,
         which is evidence of absence.
+
+        A row that COULD be ours but cannot be read -- unparseable time, or an event that cannot
+        be built -- counts into ``unreadable`` and makes the caller hold. Identity is therefore
+        tested BEFORE the time is required: dropping an unreadable row first, while some
+        unrelated row set ``evaluable``, is what let a live order read as proven absence. Only a
+        row that could be ours counts, so junk on another leg can never wedge this one.
         """
         evaluable = False
         matches: list[OrderEvent] = []
@@ -854,24 +869,36 @@ class Orchestrator:
         for raw in rows:
             identity = order_row_identity(raw)
             at = identity["at"]
+            could_be_ours = self._identity_matches(record, identity)
             if at is None:
+                if could_be_ours:
+                    unreadable += 1
                 continue
             evaluable = True
             if at < opened_at:
                 continue  # placed before we started: it cannot be ours
-            if identity["side"] != record.side or identity["quantity"] != record.quantity:
+            if not could_be_ours:
                 continue
-            token, symbol = identity["instrument_token"], identity["trading_symbol"]
-            same_token = bool(token) and token == record.instrument_token
-            same_symbol = bool(symbol) and symbol.upper() == record.trading_symbol.upper()
-            if not (same_token or same_symbol):
-                continue
-            event = normalize_order_event(raw)
+            event = normalize_order_event(raw, now=at)
             if event is None:
                 unreadable += 1
                 continue
             matches.append(event)
         return _WindowScan(evaluable=evaluable, matches=tuple(matches), unreadable=unreadable)
+
+    @staticmethod
+    def _identity_matches(record: UnknownSubmit, identity: dict) -> bool:
+        """Could this order-report row be ``record``'s order? Instrument + side + quantity.
+
+        Deliberately independent of the row's timestamp, so a row we cannot place in time can
+        still be recognised as a possible match and held on.
+        """
+        if identity["side"] != record.side or identity["quantity"] != record.quantity:
+            return False
+        token, symbol = identity["instrument_token"], identity["trading_symbol"]
+        return (bool(token) and token == record.instrument_token) or (
+            bool(symbol) and symbol.upper() == record.trading_symbol.upper()
+        )
 
     def _close_unsent_order(self, record: UnknownSubmit, message: str) -> None:
         """Mark the local PENDING row terminal for an order the broker never received.
