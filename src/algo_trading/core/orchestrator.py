@@ -166,8 +166,16 @@ class _ChainSpot:
     basis: Decimal | None = None
     future_symbol: str | None = None
     # Monotonic time the level was accepted, so chain_health can answer "is the one input
-    # everything now depends on still arriving?" rather than only "what was it".
+    # everything now depends on still arriving?" rather than only "what was it". Monotonic
+    # because every AGE decided from it (basis staleness, spot_age_s) must survive a wall-clock
+    # step.
     at: float = 0.0
+    # The same instant as NAIVE UTC wall clock, for persistence. Fixed when the level is
+    # accepted rather than re-derived per write, so republishing a held level is byte-identical
+    # and an updated_at that MOVED always means a genuinely newer observation. Naive
+    # deliberately: a tz-aware value bound into a `timestamp without time zone` column is
+    # silently shifted by the server's TimeZone GUC.
+    at_wall: datetime | None = None
 
 
 class Orchestrator:
@@ -196,6 +204,7 @@ class Orchestrator:
         self._fut_symbol: dict[str, str] = {}  # near-month futures token -> trading symbol
         self._fut_mismatch_logged: set[str] = set()  # futures tokens already reported as crossed
         self._fut_no_basis_logged: set[str] = set()  # futures tokens reported as not yet usable
+        self._fut_stale_basis_logged: set[str] = set()  # futures tokens reported as aged-out
         # Per underlying: the chain's own spot/prev-close/basis (the index cash feed is dead).
         self._chain_spot: dict[Underlying, _ChainSpot] = {}
         self._prev_close_published: dict[str, Decimal] = {}  # underlying -> last baseline written
@@ -383,6 +392,7 @@ class Orchestrator:
         self._prev_close_published.clear()
         self._fut_mismatch_logged.clear()
         self._fut_no_basis_logged.clear()
+        self._fut_stale_basis_logged.clear()
         # Broker order ids are not guaranteed unique across days and this process runs for weeks:
         # an entry cached yesterday would attribute today's fill to a tag that is no longer live.
         self._order_tags.prune_stale()
@@ -606,12 +616,24 @@ class Orchestrator:
             if token in self._ltp
         }
         spots.update({u.value: state.ltp for u, state in self._chain_spot.items()})
+        # Each chain level is stamped with WHEN IT WAS OBSERVED, not when this row was written.
+        # _record_chain_spot already drops a level whose refresh brought an unusable spot, but
+        # when the chain CALL fails -- rate limit, auth expiry, network -- it is never reached at
+        # all and the held level survives. Writing `now` for it rewrote the same ltp with a fresh
+        # updated_at every cycle, so the dashboard's age_seconds read ~0 and its stale flag never
+        # fired: the ticker showed an hour-old spot as live. The price is still published (it is
+        # the last thing we actually know); only the claim about its freshness is corrected.
+        spot_times = {
+            u.value: state.at_wall
+            for u, state in self._chain_spot.items()
+            if state.at_wall is not None
+        }
         futures = {
             underlying.value: self._ltp[token]
             for token, underlying in self._fut_token.items()
             if token in self._ltp
         }
-        written = self._repo.upsert_index_spots(spots, futures=futures)
+        written = self._repo.upsert_index_spots(spots, futures=futures, spot_times=spot_times)
         self._publish_chain_prev_closes()
         return written
 
@@ -1186,6 +1208,26 @@ class Orchestrator:
         state = self._chain_spot.get(u) if u is not None else None
         if chain is None:
             return
+        if state is not None and state.basis is not None:
+            age = time.monotonic() - state.at
+            if age > chain.rest_max_age:
+                # The basis is only as good as the spot it was measured beside. The
+                # one-strike-step plausibility guard bounds it at MEASUREMENT time, not at USE
+                # time, so through a chain outage an arbitrarily old basis kept being applied --
+                # and SENSEX's measured basis of 75 against a step of 100 is the loosest
+                # tolerance on the branch. Spot-only ATM is the correct fallback, as it is for
+                # every other refusal here.
+                if tick.instrument_token not in self._fut_stale_basis_logged:
+                    self._fut_stale_basis_logged.add(tick.instrument_token)
+                    log.warning(
+                        "future_atm_basis_stale", underlying=u.value if u else None,
+                        token=tick.instrument_token, basis_age_s=round(age, 1),
+                        max_age_s=chain.rest_max_age,
+                        detail="the basis is older than the chain's freshness window, so the "
+                               "future's price is no longer a usable stand-in for spot; ATM "
+                               "stays on the chain's last spot until the next refresh",
+                    )
+                return
         if state is None or state.basis is None:
             if tick.instrument_token not in self._fut_no_basis_logged:
                 self._fut_no_basis_logged.add(tick.instrument_token)
@@ -1364,11 +1406,12 @@ class Orchestrator:
             return
         basis, future_symbol = self._chain_basis_for(u, snap)
         if basis is not None:
-            # A fresh basis re-opens the "no basis yet" announcement for the next outage.
+            # A fresh basis re-opens both announcements for the next outage.
             self._fut_no_basis_logged.clear()
+            self._fut_stale_basis_logged.clear()
         self._chain_spot[u] = _ChainSpot(
             ltp=spot, prev_close=snap.spot_prev_close, basis=basis, future_symbol=future_symbol,
-            at=time.monotonic(),
+            at=time.monotonic(), at_wall=datetime.utcnow(),
         )
 
     def _chain_basis_for(self, u: Underlying, snap: Any) -> tuple[Decimal | None, str | None]:

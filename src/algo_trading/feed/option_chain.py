@@ -102,6 +102,16 @@ class OptionChainManager:
         self._expiry_cache: tuple[date, date | None] | None = None
         self._rest_max_age = 3.0 * max(1, settings.chain_eval_seconds)
 
+    @property
+    def rest_max_age(self) -> float:
+        """Seconds a REST-derived value stays usable: three evaluation cycles.
+
+        Read by the orchestrator so the chain SPOT and the BASIS measured beside it age on the
+        same window this manager ages its OI snapshot on, rather than on a second constant that
+        could drift away from it.
+        """
+        return self._rest_max_age
+
     # -- Index spot -> ATM window ------------------------------------------------------
 
     def on_index_tick(self, tick: Tick) -> None:

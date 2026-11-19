@@ -778,22 +778,32 @@ class Repository:
         spots: dict[str, Decimal],
         trading_day: date | None = None,
         futures: dict[str, Decimal] | None = None,
+        spot_times: dict[str, datetime] | None = None,
     ) -> int:
         """Publish the current index spot (and, when available, near-month futures LTP) per
         underlying. ``ltp``/``updated_at`` are replaced each call; ``day_open`` is written only on
         the first insert of the day (kept on conflict), so it is the day's true first price and
         survives a process re-exec. ``futures`` is keyed by underlying; an underlying absent from
         it keeps its stored futures value (never overwritten to zero) — a momentarily missing
-        futures tick must not blank the ticker."""
+        futures tick must not blank the ticker.
+
+        ``spot_times`` gives an underlying's spot its OWN observation time (NAIVE UTC, as every
+        datetime column on this schema is) instead of the write time. The dashboard's
+        ``age_seconds``/``stale`` pair is the operator's only liveness instrument for the index
+        level, so a level that has not changed since it was observed must not come back looking
+        newly measured: republishing a held price with ``updated_at = now`` reported an hour-old
+        spot as live and fresh. Absent an entry the write time is used, which is correct for
+        anything sampled in this cycle."""
         if not spots:
             return 0
         day = _today_str(trading_day)
         now = datetime.utcnow()
         futures = futures or {}
+        spot_times = spot_times or {}
         rows = []
         for u, ltp in spots.items():
             row = {"trading_day": day, "underlying": str(u), "day_open": str(ltp),
-                   "ltp": str(ltp), "updated_at": now,
+                   "ltp": str(ltp), "updated_at": spot_times.get(str(u), now),
                    "fut_ltp": "0", "fut_updated_at": None}
             fut = futures.get(u)
             if fut is not None:
