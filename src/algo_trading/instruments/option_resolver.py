@@ -51,6 +51,18 @@ class WeeklyOptionResolver:
         """Public ATM strike = spot rounded to the nearest strike step."""
         return self._atm_strike(spot, step or _DEFAULT_STRIKE_STEP.get(underlying, Decimal("50")))
 
+    def strike_bounds(self, underlying: Underlying) -> tuple[Decimal, Decimal] | None:
+        """``(lowest, highest)`` strike the scrip master lists for an underlying, or None when it
+        lists none.
+
+        This is the sanity bound on a *reported index level*: a spot whose resolved ATM falls
+        outside it cannot be this index's price. Deliberately expiry-INDEPENDENT -- it must keep
+        answering when the current-week expiry cannot be resolved, and the exchange lists strikes
+        far beyond any single day's move, so it never refuses a genuine one.
+        """
+        strikes = [i.strike for i in self._sm.for_underlying(underlying)]
+        return (min(strikes), max(strikes)) if strikes else None
+
     def find_at_strike(
         self, underlying: Underlying, strike: Decimal, option_type: OptionType,
         today: date | None = None,

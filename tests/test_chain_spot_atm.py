@@ -608,3 +608,200 @@ def test_capture_cycle_never_dies_on_a_failing_stage():
     orch = _Boom()
     assert capture_cycle(orch, elapsed=10.0, refresh_every=6.0, step=2.0) == 0.0
     assert "spots" in orch.calls  # the rest of the cycle still ran
+
+
+# -- Fix round 1: the spot needs a plausibility bound, not just a sign check ------------
+#
+# Reproduced by review: a POSITIVE sub-strike spot (0.01) rounds to ATM 0, and because
+# find_at_strike SNAPS to the nearest listed strike, ATM 0 does not fail -- it silently
+# re-windows onto the two deepest strikes in the master, stops capturing the real band and drops
+# the strategy back to the feed, logging only chain_rewindowed. A factor-10 mis-scale (2305)
+# collapses the window the same way. The sign check cannot see either.
+
+
+@pytest.mark.parametrize("spot", ["0.01", "1", "2305", "230.5", "253515", "2305000"])
+def test_positive_but_implausible_spot_never_sets_atm(spot, logs):
+    """A level whose resolved ATM is not a strike this underlying actually lists is not a spot."""
+    seen: list[str] = []
+    m = _mgr(subscribe=lambda t, _s: seen.append(t))
+    assert m.on_spot(Decimal(spot)) is False
+    assert m.atm is None and seen == []
+    assert any(e["event"] == "chain_spot_implausible" and e["log_level"] == "warning"
+               for e in logs)
+
+
+def test_implausible_spot_never_disturbs_an_established_window(logs):
+    m = _mgr()
+    m.on_spot(Decimal("23050"))
+    tokens = dict(m._chain)
+    assert m.on_spot(Decimal("0.01")) is False
+    assert m.atm == Decimal("23050") and dict(m._chain) == tokens
+    assert any(e["event"] == "chain_spot_implausible" for e in logs)
+
+
+def test_a_large_but_listed_move_is_still_accepted():
+    """The bound must not refuse a genuine fast move -- a circuit-day gap is exactly when the
+    strategy needs ATM to follow. Anything the exchange lists a strike for is plausible."""
+    m = _mgr()
+    m.on_spot(Decimal("23050"))
+    assert m.on_spot(Decimal("22050")) is True  # 1000 points, 20 strikes, still listed
+    assert m.atm == Decimal("22050")
+
+
+def test_spot_is_refused_when_the_master_lists_no_strikes(logs):
+    from algo_trading.feed.option_chain import OptionChainManager
+
+    empty = WeeklyOptionResolver(ScripMaster([]))
+    m = OptionChainManager(_settings(), empty)
+    assert m.on_spot(Decimal("23050")) is False
+    assert m.atm is None
+    assert any(e["event"] == "chain_spot_implausible" for e in logs)
+
+
+def test_spot_rejection_logging_is_throttled_but_counted(logs):
+    """Unthrottled this fires ~1.8x/s off the future feed -- an outage of its own."""
+    m = _mgr()
+    for _ in range(25):
+        m.on_spot(Decimal("0.01"))
+    assert m.spot_rejections == 25
+    rejected = [e for e in logs if e["event"] == "chain_spot_implausible"]
+    assert [e["consecutive"] for e in rejected] == [1, 10, 20]
+
+
+def test_an_accepted_spot_resets_the_rejection_streak(logs):
+    m = _mgr()
+    m.on_spot(Decimal("0.01"))
+    m.on_spot(Decimal("23050"))
+    m.on_spot(Decimal("0.01"))
+    assert [e["consecutive"] for e in logs if e["event"] == "chain_spot_implausible"] == [1, 1]
+
+
+def test_sub_strike_future_tick_cannot_collapse_the_window(engine, logs):
+    """The arithmetic path: basis 18.45 and a future tick of 18.46 imply a spot of 0.01."""
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain(spot="23050.0000", future="23068.4500")))
+    orch.refresh_chain_snapshots()
+    tokens = dict(_chain_of(orch)._chain)
+    orch.publish_tick(Tick(instrument_token="61471", exchange_segment=ExchangeSegment.NSE_FO,
+                           ltp=Decimal("18.4600"), timestamp=datetime(2025, 1, 15, tzinfo=UTC)))
+    assert _chain_of(orch).atm == Decimal("23050")
+    assert dict(_chain_of(orch)._chain) == tokens
+    assert _chain_of(orch).oi_source == "rest"  # the strategy's OI source survives
+    assert any(e["event"] == "chain_spot_implausible" for e in logs)
+
+
+def test_mis_scaled_wire_spot_leaves_atm_unset(engine, logs):
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain(spot="2305.0000")))
+    orch.refresh_chain_snapshots()
+    assert _chain_of(orch).atm is None
+    assert any(e["event"] == "chain_spot_implausible" for e in logs)
+
+
+# -- Fix round 1: one clock for the prior-day baseline ---------------------------------
+
+
+def test_prev_close_baseline_never_collides_with_todays_live_row(engine):
+    """The production box is UTC. Between 18:30 and 24:00 UTC the IST date is already tomorrow,
+    so an IST-dated 'yesterday' equals the host's today and the baseline write landed ON the live
+    row: the ticker showed yesterday's close as the live price all session."""
+    from freezegun import freeze_time
+
+    with freeze_time("2026-11-19 19:00:00"):  # 00:30 IST on the 20th; host (UTC) date is the 19th
+        orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain()))
+        orch.refresh_chain_snapshots()
+        orch.write_index_spots()
+        rows = {r.underlying: r for r in orch.repo.index_spots()}
+        assert Decimal(rows["NIFTY"].ltp) == Decimal("23050.0000")  # live row intact
+        assert orch.repo.prev_index_closes()["NIFTY"] == Decimal("25227.95")
+
+
+# -- Fix round 1: the crossed-contract guard must fail CLOSED --------------------------
+
+
+@pytest.mark.parametrize("symbol", [None, "", "   "])
+def test_basis_is_refused_when_the_future_carries_no_symbol(symbol, engine, logs):
+    """Without a symbol the basis cannot be tied to a contract, and a rollover plus one dropped
+    field would drag ATM by a whole month of carry."""
+    future = {**NIFTY_FUTURE, "ltp": "23068.4500"}
+    if symbol is None:
+        future.pop("symbol")
+    else:
+        future["symbol"] = symbol
+    call, put = _live_rows("NIFTY", 22900, 23200, 50)
+    resp = _chain_resp(spot={**NIFTY_SPOT, "ltp": "23050.0000"}, future=future, call=call, put=put)
+    orch = _orch(engine, _ChainNeo(NIFTY=resp))
+    orch.refresh_chain_snapshots()
+    assert _chain_of(orch).atm == Decimal("23050")  # spot-only ATM, which is correct
+    assert orch.chain_basis() == {}
+    assert any(e["event"] == "chain_basis_no_contract" for e in logs)
+    orch.publish_tick(Tick(instrument_token="61471", exchange_segment=ExchangeSegment.NSE_FO,
+                           ltp=Decimal("23118.4500"), timestamp=datetime(2025, 1, 15, tzinfo=UTC)))
+    assert _chain_of(orch).atm == Decimal("23050")
+
+
+def test_future_registered_without_a_symbol_cannot_move_atm(engine, logs):
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain()))
+    orch.refresh_chain_snapshots()
+    orch._fut_symbol.pop("61471")  # the other side of the same hole
+    orch.publish_tick(Tick(instrument_token="61471", exchange_segment=ExchangeSegment.NSE_FO,
+                           ltp=Decimal("23118.4500"), timestamp=datetime(2025, 1, 15, tzinfo=UTC)))
+    assert _chain_of(orch).atm == Decimal("23050")
+    assert any(e["event"] == "future_contract_mismatch" for e in logs)
+
+
+# -- Fix round 1: the only ATM input must be observable -------------------------------
+
+
+def test_chain_health_reports_the_spot_and_its_age(engine):
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain()))
+    assert orch.chain_health()["NIFTY"]["spot"] is None  # nothing has arrived yet
+    assert orch.chain_health()["NIFTY"]["spot_age_s"] is None
+    orch.refresh_chain_snapshots()
+    health = orch.chain_health()["NIFTY"]
+    assert health["spot"] == "23050.0000"
+    assert health["spot_age_s"] is not None and health["spot_age_s"] < 5
+
+
+def test_chain_health_drops_the_spot_when_a_refresh_brings_none(engine):
+    neo = _ChainNeo(NIFTY=_nifty_chain())
+    orch = _orch(engine, neo)
+    orch.refresh_chain_snapshots()
+    neo.by_underlying["NIFTY"] = _nifty_chain(spot="0")
+    orch.refresh_chain_snapshots()
+    assert orch.chain_health()["NIFTY"]["spot"] is None  # never a frozen price looking fresh
+
+
+# -- Fix round 1: minors --------------------------------------------------------------
+
+
+def test_future_tick_with_no_basis_is_announced_once(engine, logs):
+    """The docstring promised three refusals, none of them silent; this one was a bare return."""
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain()))
+    for _ in range(4):
+        orch.publish_tick(Tick(instrument_token="61471", exchange_segment=ExchangeSegment.NSE_FO,
+                               ltp=Decimal("23068.45"), timestamp=datetime(2025, 1, 15, tzinfo=UTC)))
+    assert _chain_of(orch).atm is None
+    assert len([e for e in logs if e["event"] == "future_atm_tracking_unavailable"]) == 1
+
+
+def test_index_cash_announcement_is_not_a_permanent_warning(engine, logs):
+    """A WARNING logged at every single startup is how a real one gets missed."""
+    from tests.fake_sfeed import FakeNeoV3
+
+    orch = _orch(engine, FakeNeoV3())
+    try:
+        orch.attach_live_feeds()
+        said = [e for e in logs if e["event"] == "index_cash_not_a_price_source"]
+        assert len(said) == 1 and said[0]["log_level"] == "info"
+    finally:
+        orch._coordinator.stop()
+
+
+def test_session_start_clears_per_session_chain_state(engine):
+    """A process running past IST midnight must not suppress the new day's baseline write."""
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain()))
+    orch.refresh_chain_snapshots()
+    orch.write_index_spots()
+    assert orch._chain_spot and orch._prev_close_published
+    orch.start_session()
+    assert orch._chain_spot == {} and orch._prev_close_published == {}
+    assert orch._fut_mismatch_logged == set()

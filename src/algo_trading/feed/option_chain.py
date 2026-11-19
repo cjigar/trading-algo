@@ -67,6 +67,8 @@ class OptionChainManager:
         self._rest: tuple[float, dict[tuple[Decimal, OptionType], int]] | None = None
         self.band_drift_fallbacks = 0  # REST snapshots refused because the live band left them
         self._drift_consecutive = 0
+        self.spot_rejections = 0  # index levels refused (unusable or implausible), all sources
+        self._spot_reject_streak = 0
         self._rest_max_age = 3.0 * max(1, settings.chain_eval_seconds)
 
     # -- Index spot -> ATM window ------------------------------------------------------
@@ -82,26 +84,63 @@ class OptionChainManager:
         """Set ATM from an index level, through the SAME hysteresis the index-tick path used.
         Returns whether the level was accepted.
 
-        A level that is absent, zero, negative, non-numeric, NaN or Inf is REFUSED and logged:
-        ATM stays exactly as it was (unset, if it never resolved). This is the hard guard of the
-        whole path -- an ATM of 0 would subscribe garbage strikes and aggregate 0 OI, and that is
-        how a wrong trade gets placed. ``is_finite()`` is checked before any comparison because
-        ``Decimal("NaN") > 0`` raises rather than answering False.
+        TWO guards, because a sign check alone is not enough:
+
+        1. Absent, zero, negative, non-numeric, NaN or Inf -> ``chain_spot_rejected``.
+           ``is_finite()`` is checked before any comparison (``Decimal("NaN") > 0`` raises).
+        2. A level whose RESOLVED ATM is not a strike this underlying actually lists ->
+           ``chain_spot_implausible``. A positive sub-strike level (0.01, reachable arithmetically
+           whenever ``basis < fut_ltp < step/2``, and straight off the wire) rounds to ATM 0, and
+           ``find_at_strike`` SNAPS to the nearest listed strike -- so ATM 0 does not fail, it
+           silently re-windows onto the two deepest strikes in the master, stops capturing the
+           real band and drops the strategy back to the feed. A factor-10 mis-scale collapses the
+           window the same way. Both are positive, finite numbers that pass guard 1.
+
+        Either way ATM is left exactly as it was (unset, if it never resolved) and ``_spot`` is
+        not touched: an ATM of 0 would subscribe garbage strikes and aggregate 0 OI, and that is
+        how a wrong trade gets placed.
+
+        The bound is the exchange's own listed strike range, not a distance from the last
+        accepted spot: a jump bound would refuse a genuine circuit-day gap -- precisely when ATM
+        must follow -- and, with nothing re-anchoring it, would then refuse every level after it.
+
+        Rejections are THROTTLED (first, then every tenth consecutive): the future feed drives
+        this at ~1.8 ticks/s per underlying, so an unthrottled warning is an outage of its own.
+        ``spot_rejections`` counts them all regardless.
 
         Values reaching here are already parsed by ``kotak_client._positive_decimal``; the
         contract is re-asserted because one caller derives its level arithmetically
         (``future ltp - basis``) instead of reading it off the wire.
         """
         if not isinstance(ltp, Decimal) or not ltp.is_finite() or ltp <= 0:
-            log.warning("chain_spot_rejected", underlying=self._underlying.value, source=source,
-                        value=str(ltp), atm=str(self._atm) if self._atm is not None else None,
-                        detail="an absent/zero/non-finite spot never sets ATM")
+            self._refuse_spot("chain_spot_rejected", source, ltp,
+                              "an absent/zero/non-finite spot never sets ATM")
             return False
-        self._spot = ltp
         new_atm = self._resolver.atm_strike(self._underlying, ltp, self._step)
+        bounds = self._resolver.strike_bounds(self._underlying)
+        if bounds is None or not (bounds[0] <= new_atm <= bounds[1]):
+            listed = f"{bounds[0]}..{bounds[1]}" if bounds is not None else "none listed"
+            self._refuse_spot(
+                "chain_spot_implausible", source, ltp,
+                f"resolved ATM {new_atm} is outside this underlying's listed strikes ({listed}); "
+                "a sub-strike or mis-scaled level would snap the window onto the deepest strikes",
+            )
+            return False
+        self._spot_reject_streak = 0
+        self._spot = ltp
         if self._atm is None or new_atm != self._atm and abs(ltp - self._atm) > (self._step / 2 + self._hysteresis):
             self._set_atm(new_atm)
         return True
+
+    def _refuse_spot(self, event: str, source: str, ltp: object, detail: str) -> None:
+        """Count a refused level and log it on the first and every tenth consecutive one."""
+        self.spot_rejections += 1
+        self._spot_reject_streak += 1
+        n = self._spot_reject_streak
+        if n == 1 or n % 10 == 0:
+            log.warning(event, underlying=self._underlying.value, source=source, value=str(ltp),
+                        atm=str(self._atm) if self._atm is not None else None,
+                        consecutive=n, total=self.spot_rejections, detail=detail)
 
     def _set_atm(self, atm: Decimal) -> None:
         self._atm = atm

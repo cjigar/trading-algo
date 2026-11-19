@@ -94,6 +94,9 @@ class _ChainSpot:
     prev_close: Decimal | None = None
     basis: Decimal | None = None
     future_symbol: str | None = None
+    # Monotonic time the level was accepted, so chain_health can answer "is the one input
+    # everything now depends on still arriving?" rather than only "what was it".
+    at: float = 0.0
 
 
 class Orchestrator:
@@ -121,6 +124,7 @@ class Orchestrator:
         self._fut_token: dict[str, Underlying] = {}  # near-month futures token -> underlying (ticker)
         self._fut_symbol: dict[str, str] = {}  # near-month futures token -> trading symbol
         self._fut_mismatch_logged: set[str] = set()  # futures tokens already reported as crossed
+        self._fut_no_basis_logged: set[str] = set()  # futures tokens reported as not yet usable
         # Per underlying: the chain's own spot/prev-close/basis (the index cash feed is dead).
         self._chain_spot: dict[Underlying, _ChainSpot] = {}
         self._prev_close_published: dict[str, Decimal] = {}  # underlying -> last baseline written
@@ -250,12 +254,28 @@ class Orchestrator:
         once a basis has been measured, keep ATM moving between chain refreshes.
 
         ``trading_symbol`` is retained so a tick can be matched against the contract the basis
-        was measured on -- see :meth:`_track_atm_from_future`."""
+        was measured on -- see :meth:`_track_atm_from_future`. Registering without one is allowed
+        (the ticker still works) but DISABLES ATM tracking for that token, because the match
+        fails closed; it is announced here rather than discovered mid-incident."""
         self._fut_token[token] = underlying
         if trading_symbol:
             self._fut_symbol[token] = trading_symbol
+        else:
+            log.warning("future_registered_without_symbol", underlying=underlying.value,
+                        token=token,
+                        detail="ATM cannot track this future: its ticks cannot be matched to the "
+                               "contract a basis was measured on")
 
     def start_session(self) -> AlgoState:
+        # Per-session state, cleared because this is called again at each market open: a process
+        # that runs past IST midnight would otherwise suppress the new day's prev-close baseline
+        # (the value is unchanged, so the "only on change" guard would skip it) and report a
+        # crossed future contract once ever rather than once per rollover. The levels themselves
+        # are rebuilt by the first chain refresh seconds later.
+        self._chain_spot.clear()
+        self._prev_close_published.clear()
+        self._fut_mismatch_logged.clear()
+        self._fut_no_basis_logged.clear()
         state = self._risk.start_session()
         if self._oi_mode:
             for strat in self._oi_strategies.values():
@@ -323,7 +343,10 @@ class Orchestrator:
         # cash subscription is kept (it costs nothing and would start working if Kotak ever fixed
         # it) but it is no longer a price source. ATM and the ticker's spot come from the
         # option_chain response's own spot block; see refresh_chain_snapshots().
-        log.warning(
+        # INFO, not WARNING: this is a known, permanent, expected state of every startup, and a
+        # warning that always fires is how a real one gets missed. The actionable events are the
+        # chain_spot_* refusals, which fire only when the replacement input misbehaves.
+        log.info(
             "index_cash_not_a_price_source",
             underlyings=subscribed,
             detail="index cash tokens answer last_traded_price=0.0 and never update on any SDK "
@@ -470,9 +493,20 @@ class Orchestrator:
         number, not a price -- and is untrusted exactly like ``oi.chg``.
 
         Written only when the value CHANGES, so this is one write per underlying per day rather
-        than one per cycle. Dated the IST calendar day before today: the row is a baseline cache
-        and ``prev_index_closes`` only asks which stored row is the most recent earlier one, so
-        whether that date was itself a trading day does not change the answer.
+        than one per cycle.
+
+        Dated with ``date.today()`` -- the SAME clock the read side uses (``_today_str`` ->
+        ``date.today()``) and NOT the IST calendar date. Mixing the two puts one key on two
+        clocks: on a UTC host between 18:30 and 24:00 UTC the IST date is already tomorrow, so an
+        IST-dated "yesterday" equals the host's today and this write COLLIDES with the live row on
+        ``(trading_day, underlying)`` -- the ticker then shows yesterday's close as the live price
+        and the day change silently falls back to ``day_open`` for the whole session. The
+        production host is UTC, squarely inside that window.
+
+        Whether the resulting date was itself a trading day does not matter:
+        ``prev_index_closes`` only asks which stored row is the most recent EARLIER one. (The
+        India VIX path differs -- it passes NSE's *stated* ``previousDay`` and never derives a
+        date; this one has no such field to pass.)
         """
         pending = {
             u.value: state.prev_close
@@ -482,9 +516,7 @@ class Orchestrator:
         }
         if not pending:
             return
-        self._repo.upsert_index_spots(
-            pending, trading_day=datetime.now(_IST).date() - timedelta(days=1)
-        )
+        self._repo.upsert_index_spots(pending, trading_day=date.today() - timedelta(days=1))
         self._prev_close_published.update(pending)
 
     def refresh_broker_account(self) -> dict:
@@ -664,21 +696,33 @@ class Orchestrator:
         ``fut_ltp - basis``, with the basis measured on the last refresh from a SINGLE response.
 
         Three refusals, none of them silent:
-          - no basis yet (or it was rejected as implausible): a bare future price is not a spot,
-          - the ticking contract is not the one the basis was measured on (after a rollover the
-            chain's future and the subscribed one differ; crossing them would drag ATM by a whole
-            month of basis) -- reported once per token, not once per tick,
+          - no basis yet (or it was rejected as implausible): a bare future price is not a spot.
+            Announced once per token per basis outage, not once per tick,
+          - the ticking contract is not PROVABLY the one the basis was measured on. This fails
+            CLOSED: an unknown symbol on either side refuses, it does not tolerate. After a
+            rollover the chain's future and the subscribed one differ, and crossing them would
+            drag ATM by a whole month of carry. Reported once per token,
           - the message carried no usable price: SENSEX's FIRST live message had no
             ``last_traded_price`` at all, so a tick's price is treated as optional here and the
             arithmetic is never applied to a non-number. ``on_spot`` logs the rejection.
+
+        Spot-only ATM is a correct fallback for all three, which is why closing costs nothing.
         """
         u = self._fut_token.get(tick.instrument_token)
         chain = self._oi_chains.get(u) if u is not None else None
         state = self._chain_spot.get(u) if u is not None else None
-        if chain is None or state is None or state.basis is None:
+        if chain is None:
+            return
+        if state is None or state.basis is None:
+            if tick.instrument_token not in self._fut_no_basis_logged:
+                self._fut_no_basis_logged.add(tick.instrument_token)
+                log.info("future_atm_tracking_unavailable", underlying=u.value if u else None,
+                         token=tick.instrument_token,
+                         detail="no basis measured yet; the future's price alone is not a spot, "
+                                "ATM waits for the next chain refresh")
             return
         symbol = self._fut_symbol.get(tick.instrument_token)
-        if state.future_symbol is not None and symbol is not None and symbol != state.future_symbol:
+        if not symbol or symbol != state.future_symbol:
             if tick.instrument_token not in self._fut_mismatch_logged:
                 self._fut_mismatch_logged.add(tick.instrument_token)
                 log.warning("future_contract_mismatch", underlying=u.value if u else None,
@@ -799,8 +843,10 @@ class Orchestrator:
             return
         # ROTATION: one underlying per cycle. The endpoint rate-limits hard (a second call inside
         # ~10s is rejected), so two back-to-back calls would starve the second underlying on
-        # every cycle. With N underlyings each refreshes every N cycles; the manager's freshness
-        # window is 3 cycles, so this holds for N <= 2 (N=3 would sit exactly at the limit).
+        # every cycle. N here is the number of CAPTURED underlyings (the rotation set below is
+        # _oi_chains, not _oi_strategies): each refreshes every N cycles, and the manager's
+        # freshness window is 3 cycles, so this holds for N <= 2 (N=3 would sit exactly at the
+        # limit). Capturing a third underlying needs that window widened first.
         order = list(self._oi_chains)
         if not order:
             return
@@ -844,8 +890,12 @@ class Orchestrator:
             self._chain_spot.pop(u, None)
             return
         basis, future_symbol = self._chain_basis_for(u, snap)
+        if basis is not None:
+            # A fresh basis re-opens the "no basis yet" announcement for the next outage.
+            self._fut_no_basis_logged.clear()
         self._chain_spot[u] = _ChainSpot(
             ltp=spot, prev_close=snap.spot_prev_close, basis=basis, future_symbol=future_symbol,
+            at=time.monotonic(),
         )
 
     def _chain_basis_for(self, u: Underlying, snap: Any) -> tuple[Decimal | None, str | None]:
@@ -860,6 +910,15 @@ class Orchestrator:
         """
         if snap.future_ltp is None or snap.spot_ltp is None:
             return None, None  # already logged by the client (chain_future_unreadable)
+        if not snap.future_symbol:
+            # FAIL CLOSED. The broker sends the symbol absent, empty or whitespace often enough
+            # that this is reachable, and a basis with no contract attached cannot be matched to
+            # the ticks it is applied to: after a rollover that would drag ATM by a whole month
+            # of carry. Spot-only ATM is a correct fallback, so refusing costs nothing.
+            log.warning("chain_basis_no_contract", underlying=u.value,
+                        spot=str(snap.spot_ltp), future=str(snap.future_ltp),
+                        detail="future quoted with no trading symbol; ATM tracks the chain spot only")
+            return None, None
         basis = snap.future_ltp - snap.spot_ltp
         step = self._settings.strike_step_for(u)
         if not basis.is_finite() or abs(basis) > step:
@@ -878,17 +937,28 @@ class Orchestrator:
         return {u.value: s.basis for u, s in self._chain_spot.items() if s.basis is not None}
 
     def chain_health(self) -> dict[str, dict[str, Any]]:
-        """Per traded underlying: where the strategy's OI currently comes from and how often the
-        REST chain has failed to refresh or drifted off the live band."""
+        """Per traded underlying: where the strategy's OI currently comes from, how often the
+        REST chain has failed to refresh or drifted off the live band, and the chain spot with
+        its age.
+
+        The spot is reported because it is now the ONLY ATM input in the system: "is the one
+        input everything depends on still arriving?" has to be answerable from here. ``spot`` is
+        None whenever no usable level is held -- including after a refresh brought an unusable
+        one, since the stale level is dropped rather than republished.
+        """
+        now = time.monotonic()
         out: dict[str, dict[str, Any]] = {}
         for u, chain in self._oi_chains.items():
             if u not in self._oi_strategies:
                 continue
+            spot = self._chain_spot.get(u)
             out[u.value] = {
                 "oi_source": chain.oi_source,
                 "refresh_failures": self.chain_refresh_failures.get(u, 0),
                 "refresh_failures_total": self.chain_refresh_failures_total.get(u, 0),
                 "band_drift_fallbacks": chain.band_drift_fallbacks,
+                "spot": str(spot.ltp) if spot is not None else None,
+                "spot_age_s": round(now - spot.at, 1) if spot is not None else None,
             }
         return out
 

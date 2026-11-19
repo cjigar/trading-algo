@@ -306,5 +306,7 @@ def test_chain_health_exposes_both_counters(scrip, engine):
     orch = _build_neo(scrip, engine, _ChainNeo({"call": [], "put": []}))
     orch.refresh_chain_snapshots()
     h = orch.chain_health()
+    # The chain spot is the only ATM input in the system, so its value and age are reported too;
+    # both are None here because this response carries no spot block at all.
     assert h["NIFTY"] == {"oi_source": "feed", "refresh_failures": 1, "refresh_failures_total": 1,
-                          "band_drift_fallbacks": 0}
+                          "band_drift_fallbacks": 0, "spot": None, "spot_age_s": None}
