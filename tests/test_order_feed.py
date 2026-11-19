@@ -20,6 +20,8 @@ rename in the SDK fails here rather than silently changing what the handler sees
 
 from __future__ import annotations
 
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -32,6 +34,7 @@ from algo_trading.domain.enums import OrderState, Side, Underlying
 from algo_trading.domain.models import OrderEvent, Trade
 from algo_trading.execution.order_manager import OrderManager
 from algo_trading.execution.paper_broker import PaperBroker
+from algo_trading.execution.position_tracker import PositionTracker
 from algo_trading.persistence.repositories import Repository
 from tests.conftest import make_instrument, make_order_request
 from tests.fake_sfeed import order_update, position_update
@@ -1124,3 +1127,65 @@ def test_dropping_evidence_at_the_cap_is_reported(engine):
     assert len(evicted) == 2  # the 1st eviction and the 10th, not one per frame
     assert evicted[0]["trading_symbol"] == "NIFTY25JAN23000CE"
     assert evicted[0]["evicted_total"] == 1 and evicted[1]["evicted_total"] == 10
+
+
+# -- Important 1: the bookkeeping two threads now share needs a guard -----------------
+
+
+def test_one_fill_delivered_to_two_threads_books_exactly_one_trade(engine):
+    """This branch revived a dead concurrency: the order-feed bridge thread runs
+    ``_emit -> handle_event -> _record_fill -> _on_fill -> PositionTracker.on_fill`` while the
+    trading thread runs ``_settle_tag_matched -> handle_event`` for the same leg, and round 2
+    added a SECOND settlement trigger from the feed thread.
+
+    ``_record_fill`` does ``get()`` ... ``record_trade()`` ... ``pop()`` with no atomicity, so
+    both callers can pass the ``get`` before either reaches the ``pop``. One broker fill of 75
+    then becomes two trade rows and double the exposure -- which feeds ``day_pnl()`` and
+    therefore the kill switch, and which the dashboard replays to rebuild positions.
+
+    The interleaving is FORCED by holding the first caller inside ``record_trade`` until the
+    second has entered ``handle_event``; it is a real race, not one observed naturally.
+    """
+    repo = Repository(engine)
+    registry = OrderTagRegistry(resolver=repo.client_tag_for_broker_order_id)
+    tracker = PositionTracker()
+    om = OrderManager(
+        _AckOnlyBroker(), repo, get_settings(), on_fill=tracker.on_fill, tags=registry
+    )
+    om.submit(make_order_request(client_tag="t-race2", quantity=75, price="100"))
+
+    inside = threading.Event()
+    real_record_trade = repo.record_trade
+
+    def slow_record_trade(trade, *a, **kw):
+        inside.set()        # "I am inside the critical section"
+        time.sleep(0.3)     # ...and I stay here while the other caller runs
+        return real_record_trade(trade, *a, **kw)
+
+    repo.record_trade = slow_record_trade  # type: ignore[method-assign]
+
+    event = OrderEvent(
+        client_tag="t-race2", broker_order_id="B1", state=OrderState.FILLED,
+        filled_quantity=75, average_price=Decimal("100"), timestamp=datetime.now(UTC), message="",
+    )
+    answers: list[bool] = []
+    errors: list[BaseException] = []
+
+    def call() -> None:
+        try:
+            answers.append(om.handle_event(event))
+        except BaseException as exc:  # noqa: BLE001 - a thread death must fail the test loudly
+            errors.append(exc)
+
+    feed_thread = threading.Thread(target=call)
+    feed_thread.start()
+    assert inside.wait(timeout=10), "the first caller never reached record_trade"
+    trading_thread = threading.Thread(target=call)  # enters while the first is still inside
+    trading_thread.start()
+    for t in (feed_thread, trading_thread):
+        t.join(timeout=20)
+
+    assert errors == []
+    assert len(repo.trades_for_day()) == 1, "one broker fill of 75 booked more than once"
+    pos = tracker.position_for(SYMBOL)
+    assert pos is not None and pos.quantity == 75, f"exposure double-counted: {pos}"

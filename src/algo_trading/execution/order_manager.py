@@ -11,6 +11,7 @@ Responsibilities:
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 
@@ -68,6 +69,22 @@ class OrderManager:
         # so this map is the ONLY way a fill reaches the right leg. Shared with the feed handler
         # (the orchestrator passes one registry to both); a private one keeps paper mode working.
         self._tags = tags if tags is not None else OrderTagRegistry()
+        # Serialises handle_event, which is the single funnel every order event from BOTH threads
+        # passes through: the order-feed bridge thread (_emit -> publish_order_event) and the
+        # trading thread (_settle_tag_matched, reconcile, submit, the paper drain). Round 2 added
+        # a second settlement trigger from the feed thread as well.
+        #
+        # _record_fill does get() ... record_trade() ... pop() with no atomicity, so without this
+        # both callers could pass the get before either reached the pop: one broker fill of 75
+        # became two trade rows and double the exposure, which feeds day_pnl() and therefore the
+        # kill switch, and which the dashboard replays to rebuild positions.
+        #
+        # RLock, not Lock: no call site nests today (every one is top level -- the bus, submit,
+        # the paper drain, reconcile, _settle_tag_matched), but a fill handler that ever submits
+        # an exit synchronously would deadlock the FEED thread on a plain lock, and the trading
+        # thread's 15:15 square_off_all funnels through here too. Re-entrancy on one thread
+        # cannot interleave with another thread, so the atomicity this guards is unaffected.
+        self._event_lock = threading.RLock()
 
     def has_pending_for(self, *, trading_symbol: str = "", instrument_token: str = "") -> bool:
         """Is a leg we submitted still unbooked for this instrument?
@@ -221,13 +238,20 @@ class OrderManager:
         The return value is load-bearing for the reconcile of an unconfirmed write: releasing an
         entry block on an order the broker says filled is only safe once the fill has actually
         reached the position tracker, otherwise ``open_position_count()`` stays 0 on a live leg.
+
+        Serialised: this is the one funnel both the feed thread and the trading thread reach the
+        shared bookkeeping through, and holding the lock across the whole call is what makes
+        ``_record_fill``'s get/record/pop atomic. See ``_event_lock``.
         """
-        self._repo.apply_order_event(event)
-        if event.state is OrderState.FILLED and event.filled_quantity > 0:
-            return self._record_fill(event)
-        if event.state is OrderState.REJECTED:
-            self._repo.record_audit("order_rejected", event.message, {"client_tag": event.client_tag})
-        return False
+        with self._event_lock:
+            self._repo.apply_order_event(event)
+            if event.state is OrderState.FILLED and event.filled_quantity > 0:
+                return self._record_fill(event)
+            if event.state is OrderState.REJECTED:
+                self._repo.record_audit(
+                    "order_rejected", event.message, {"client_tag": event.client_tag}
+                )
+            return False
 
     def _record_fill(self, event: OrderEvent) -> bool:
         """Record the trade for a fill. False when the order is not one we track locally."""
