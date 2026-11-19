@@ -18,6 +18,7 @@ live response shape differs.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -162,6 +163,28 @@ def _load_neo_api():  # pragma: no cover - requires the external SDK
     return NeoAPI
 
 
+@dataclass(frozen=True)
+class ChainSnapshot:
+    """What one ``NeoAPI.option_chain`` response carries: the OI rows and the index level.
+
+    ``spot_ltp``/``spot_prev_close`` come from the response's ``spot`` block and are the ONLY
+    live index level this system has (the index cash tokens are dead on the feed).
+    ``future_ltp``/``future_symbol`` are the near-month future quoted in the same payload; its
+    continuous ticks track ATM between chain refreshes.
+
+    ``future.prevClose`` is deliberately absent: it reads ``10643360`` for NIFTY -- an OI-scale
+    number, not a price -- and is untrusted exactly like ``oi.chg``. Day change comes from
+    ``spot_prev_close`` only. Every price here is either a finite, strictly positive Decimal or
+    None; none of them is ever zero-filled.
+    """
+
+    rows: list[dict]
+    spot_ltp: Decimal | None = None
+    spot_prev_close: Decimal | None = None
+    future_ltp: Decimal | None = None
+    future_symbol: str | None = None
+
+
 class KotakClient:
     """Typed wrapper around the Kotak Neo SDK's ``NeoAPI`` client."""
 
@@ -301,6 +324,27 @@ class KotakClient:
         OI silently biases the CE/PE aggregate the entry decision is computed from. Volume and the
         previous-day OI are optional and become None when unreadable. An error payload raises
         ``BrokerError`` so the caller degrades to the feed-derived chain.
+
+        A thin wrapper over :meth:`option_chain_snapshot`: the rows and nothing else, so a caller
+        that only aggregates OI is untouched by the spot/future the same payload carries.
+        """
+        return self.option_chain_snapshot(underlying, expiry, count).rows
+
+    def option_chain_snapshot(
+        self, underlying: Underlying, expiry: str | None = None, count: int | None = None,
+    ) -> ChainSnapshot:
+        """One ``option_chain`` response: the OI rows (see :meth:`option_chain`) PLUS the spot and
+        near-month future the SAME payload reports.
+
+        The chain's own ``spot`` block is this system's only live index level: the index CASH
+        tokens (``nse_cm|26000``, ``bse_cm|1``) answer ``last_traded_price=0.0`` on every SDK path
+        and never update. Reading spot from here also makes spot and OI consistent by
+        construction -- they come out of a single response.
+
+        ``spot_ltp``, ``spot_prev_close`` and ``future_ltp`` are each None unless they parsed as a
+        finite, strictly positive number, and every rejection logs its own event. The three parts
+        are independent: a shape change in ``spot``/``future`` never costs the caller its OI rows,
+        and an unreadable row never costs it the spot.
         """
         kwargs: dict[str, Any] = {
             "exchange": _CHAIN_EXCHANGE.get(underlying, "nse_fo"),
@@ -315,28 +359,13 @@ class KotakClient:
             err = resp.get("Error") or resp.get("error") or resp.get("errMsg") or resp.get("fault")
             if err or str(resp.get("status", "")).upper() == "ERROR":
                 raise BrokerError(f"option_chain error: {err or resp.get('message') or resp}", retryable=False)
-        lists = (
-            [resp.get("call"), resp.get("put")] if isinstance(resp, dict) else [None, None]
+        spot_ltp, spot_prev_close = _parse_chain_spot(resp, underlying)
+        future_ltp, future_symbol = _parse_chain_future(resp, underlying)
+        return ChainSnapshot(
+            rows=_parse_chain_rows(resp, underlying),
+            spot_ltp=spot_ltp, spot_prev_close=spot_prev_close,
+            future_ltp=future_ltp, future_symbol=future_symbol,
         )
-        if not any(isinstance(x, list) for x in lists):
-            # SUCCESS-shaped but no call/put lists: the broker's shape changed.
-            log.warning("option_chain_no_lists", underlying=underlying.value,
-                        response_keys=sorted(resp) if isinstance(resp, dict) else type(resp).__name__)
-            return []
-        raw = [r for x in lists if isinstance(x, list) for r in x]
-        out: list[dict] = []
-        for r in raw:
-            parsed = _parse_chain_row(r)
-            if parsed is not None:
-                out.append(parsed)
-        dropped = len(raw) - len(out)
-        # "The broker gave us nothing" and "something we could not read" must never look the same.
-        if not raw:
-            log.warning("option_chain_empty", underlying=underlying.value)
-        elif dropped:
-            log.warning("option_chain_rows_unreadable", underlying=underlying.value,
-                        rows=len(raw), dropped=dropped, kept=len(out))
-        return out
 
     @staticmethod
     def _as_list_strict(resp: Any) -> list | None:
@@ -540,6 +569,91 @@ def _positive_decimal(raw: Any) -> Decimal | None:
     except (InvalidOperation, ValueError):
         return None
     return d if d.is_finite() and d > 0 else None
+
+
+def _parse_chain_rows(resp: Any, underlying: Underlying) -> list[dict]:
+    """The response's call+put entries as snapshot rows (see ``KotakClient.option_chain``).
+
+    "The broker gave us nothing", "the broker's shape changed" and "the broker gave us something
+    we could not read" each log their own event and must never look the same.
+    """
+    lists = (
+        [resp.get("call"), resp.get("put")] if isinstance(resp, dict) else [None, None]
+    )
+    if not any(isinstance(x, list) for x in lists):
+        # SUCCESS-shaped but no call/put lists: the broker's shape changed.
+        log.warning("option_chain_no_lists", underlying=underlying.value,
+                    response_keys=sorted(resp) if isinstance(resp, dict) else type(resp).__name__)
+        return []
+    raw = [r for x in lists if isinstance(x, list) for r in x]
+    out: list[dict] = []
+    for r in raw:
+        parsed = _parse_chain_row(r)
+        if parsed is not None:
+            out.append(parsed)
+    dropped = len(raw) - len(out)
+    if not raw:
+        log.warning("option_chain_empty", underlying=underlying.value)
+    elif dropped:
+        log.warning("option_chain_rows_unreadable", underlying=underlying.value,
+                    rows=len(raw), dropped=dropped, kept=len(out))
+    return out
+
+
+def _parse_chain_spot(resp: Any, underlying: Underlying) -> tuple[Decimal | None, Decimal | None]:
+    """``(spot ltp, spot previous close)`` from the response's ``spot`` block.
+
+    Live shape: ``{"exchId": "Nifty 50", "exSeg": "nse_cm", "symbol": "Nifty 50",
+    "ltp": "25351.5500", "prevClose": "25227.95"}`` -- every numeric a string.
+
+    An absent, misshaped, zero, non-numeric, NaN or Inf ltp yields ``(None, None)``: this value
+    sets ATM, and an ATM of 0 would subscribe garbage strikes and aggregate 0 OI. A bad ltp
+    discredits the whole block, so the previous close is not salvaged from it either. Both
+    rejections are logged -- a dead spot is exactly the failure that produced an idle capture
+    reporting itself healthy.
+    """
+    spot = resp.get("spot") if isinstance(resp, dict) else None
+    if not isinstance(spot, dict):
+        log.warning("chain_spot_unreadable", underlying=underlying.value, reason="no spot block",
+                    spot_type=type(spot).__name__,
+                    response_keys=sorted(resp) if isinstance(resp, dict) else type(resp).__name__)
+        return None, None
+    ltp = _positive_decimal(spot.get("ltp"))
+    if ltp is None:
+        log.warning("chain_spot_unreadable", underlying=underlying.value,
+                    reason="ltp is not a finite positive number",
+                    raw_ltp=str(spot.get("ltp"))[:40], symbol=str(spot.get("symbol"))[:40])
+        return None, None
+    prev_close = _positive_decimal(spot.get("prevClose"))
+    if prev_close is None:
+        # Non-fatal: the live level still drives ATM, only the ticker's day change is affected.
+        log.warning("chain_spot_prev_close_unreadable", underlying=underlying.value,
+                    raw_prev_close=str(spot.get("prevClose"))[:40])
+    return ltp, prev_close
+
+
+def _parse_chain_future(resp: Any, underlying: Underlying) -> tuple[Decimal | None, str | None]:
+    """``(future ltp, future symbol)`` from the response's ``future`` block, or ``(None, None)``.
+
+    Live shape: ``{"exchId": "61471", "symbol": "NIFTY26NOVFUT", "ltp": "25370.0000",
+    "prevClose": "10643360", "expiry": "2026-11-23"}``. ``prevClose`` is NOT read: it is an
+    OI-scale number, not a price.
+
+    Reported only when the price is usable -- a symbol with no price is misleading state, and the
+    caller's fallback (spot-only ATM) is correct without it.
+    """
+    fut = resp.get("future") if isinstance(resp, dict) else None
+    if not isinstance(fut, dict):
+        log.warning("chain_future_unreadable", underlying=underlying.value,
+                    reason="no future block", future_type=type(fut).__name__)
+        return None, None
+    ltp = _positive_decimal(fut.get("ltp"))
+    if ltp is None:
+        log.warning("chain_future_unreadable", underlying=underlying.value,
+                    reason="ltp is not a finite positive number",
+                    raw_ltp=str(fut.get("ltp"))[:40], symbol=str(fut.get("symbol"))[:40])
+        return None, None
+    return ltp, str(fut.get("symbol") or "").strip() or None
 
 
 def _parse_chain_row(row: Any) -> dict | None:

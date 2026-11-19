@@ -72,10 +72,36 @@ class OptionChainManager:
     # -- Index spot -> ATM window ------------------------------------------------------
 
     def on_index_tick(self, tick: Tick) -> None:
-        self._spot = tick.ltp
-        new_atm = self._resolver.atm_strike(self._underlying, tick.ltp, self._step)
-        if self._atm is None or new_atm != self._atm and abs(tick.ltp - self._atm) > (self._step / 2 + self._hysteresis):
+        """An index-feed tick as the spot. Retained for the paper/backtest path and for any
+        exchange that does quote index cash: on the live account the index cash tokens
+        (``nse_cm|26000``, ``bse_cm|1``) answer ltp=0 forever, so ATM comes from
+        :meth:`on_spot`, fed by the chain's own spot block, instead."""
+        self.on_spot(tick.ltp, source="index_feed")
+
+    def on_spot(self, ltp: Decimal | None, *, source: str = "chain") -> bool:
+        """Set ATM from an index level, through the SAME hysteresis the index-tick path used.
+        Returns whether the level was accepted.
+
+        A level that is absent, zero, negative, non-numeric, NaN or Inf is REFUSED and logged:
+        ATM stays exactly as it was (unset, if it never resolved). This is the hard guard of the
+        whole path -- an ATM of 0 would subscribe garbage strikes and aggregate 0 OI, and that is
+        how a wrong trade gets placed. ``is_finite()`` is checked before any comparison because
+        ``Decimal("NaN") > 0`` raises rather than answering False.
+
+        Values reaching here are already parsed by ``kotak_client._positive_decimal``; the
+        contract is re-asserted because one caller derives its level arithmetically
+        (``future ltp - basis``) instead of reading it off the wire.
+        """
+        if not isinstance(ltp, Decimal) or not ltp.is_finite() or ltp <= 0:
+            log.warning("chain_spot_rejected", underlying=self._underlying.value, source=source,
+                        value=str(ltp), atm=str(self._atm) if self._atm is not None else None,
+                        detail="an absent/zero/non-finite spot never sets ATM")
+            return False
+        self._spot = ltp
+        new_atm = self._resolver.atm_strike(self._underlying, ltp, self._step)
+        if self._atm is None or new_atm != self._atm and abs(ltp - self._atm) > (self._step / 2 + self._hysteresis):
             self._set_atm(new_atm)
+        return True
 
     def _set_atm(self, atm: Decimal) -> None:
         self._atm = atm
