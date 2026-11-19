@@ -267,6 +267,10 @@ class Orchestrator:
         # can never be released as "absent" or "nothing executed" — a fill in hand is evidence
         # against absence exactly as an unreadable in-window row is (see commit 0da71b1).
         self._unattributed_fills: dict[str, list[UnattributedOrder]] = {}
+        # Per symbol, how many evidence entries the cap has evicted this session. Drives a
+        # throttled WARNING: a cap that drops evidence silently is indistinguishable from a cap
+        # that was never reached.
+        self._unattributed_evictions: dict[str, int] = {}
         # Instruments this ACCOUNT traded today through this algo (symbol + token), read once per
         # session from the day's order rows. See _fill_could_be_ours.
         self._traded_today_symbols: set[str] = set()
@@ -387,6 +391,7 @@ class Orchestrator:
         # Yesterday's unattributable fills must not hold today's blocks: a new session's
         # unconfirmed submits are new orders, and the old evidence has been reported already.
         self._unattributed_fills.clear()
+        self._unattributed_evictions.clear()
         state = self._risk.start_session()
         if self._oi_mode:
             for strat in self._oi_strategies.values():
@@ -1637,13 +1642,47 @@ class Orchestrator:
         )
 
     def _record_unattributed_fill(self, report: UnattributedOrder) -> None:
-        """Keep the fill as evidence against a later "absent" conclusion for the same leg."""
+        """Keep the fill as evidence against a later "absent" conclusion for the same leg.
+
+        At the cap this evicts the OLDEST entry, never the arrival. Dropping the newest made a
+        saturated bucket FAIL-OPEN: the genuine fill was silently discarded, nothing held the
+        leg, and the entry block lifted while a real, unbooked, unmanaged fill existed -- the
+        duplicate-real-money-entry that round 1 closed, reopened one layer down. It is the same
+        bug class, and the same fix, as the handler's own ``_hold``: evict the oldest frame.
+
+        The bucket counts FRAMES, not orders -- one hand-placed order delivered as 25/50/75
+        arrives as three -- so entries are also deduped by broker order id. This account
+        hand-trades the strikes the algo picks, ~100 orders a day, and that is what made
+        saturation reachable rather than theoretical.
+        """
         key = report.trading_symbol.strip().upper()
         if not key:
             return
         bucket = self._unattributed_fills.setdefault(key, [])
-        if len(bucket) < _MAX_UNATTRIBUTED_PER_SYMBOL:
-            bucket.append(report)
+        order_id = report.broker_order_id.strip()
+        if order_id:
+            for i, held in enumerate(bucket):
+                if held.broker_order_id.strip() == order_id:
+                    bucket[i] = report  # same order, later frame: keep its current state
+                    return
+        bucket.append(report)
+        if len(bucket) <= _MAX_UNATTRIBUTED_PER_SYMBOL:
+            return
+        dropped = bucket.pop(0)
+        n = self._unattributed_evictions[key] = self._unattributed_evictions.get(key, 0) + 1
+        if n == 1 or n % 10 == 0:
+            log.warning(
+                "unattributed_fill_evidence_evicted",
+                trading_symbol=key,
+                broker_order_id=dropped.broker_order_id,
+                filled=dropped.filled_quantity,
+                evicted_total=n,
+                cap=_MAX_UNATTRIBUTED_PER_SYMBOL,
+                detail="the per-instrument evidence cap is saturated, so the OLDEST unattributed "
+                       "fill was discarded to keep the newest. Entry blocks are unaffected, but "
+                       "this many unattributable fills on one instrument is itself abnormal: "
+                       "reconcile this instrument against the broker by hand",
+            )
 
     def _unattributed_fills_for(self, record: UnknownSubmit) -> list[UnattributedOrder]:
         """Unattributable fills that match this unconfirmed leg (instrument + side + quantity).

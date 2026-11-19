@@ -1043,3 +1043,84 @@ def test_a_fill_from_hours_earlier_is_still_not_evidence(engine):
 
     assert orch.reconcile_unknown_submits() == {"NIFTY25JAN23000CE": "absent"}
     assert orch.risk.unknown_submits == {}
+
+
+# -- Critical 3: a SATURATED evidence bucket must not be fail-open --------------------
+
+
+@pytest.mark.parametrize("stale_entries", [0, 1, 16, 40])
+def test_a_saturated_evidence_bucket_still_holds_the_block(engine, stale_entries):
+    """The cap dropped the NEWEST entry, so once the bucket was full the genuine fill was
+    silently discarded, nothing held, and the entry block lifted while a real, unbooked,
+    unmanaged fill existed — round 1's Critical 1, reopened one layer down.
+
+    Reachability is not exotic: the bucket counts FRAMES, not orders (one hand-placed order
+    delivered as 25/50/75 is three entries), and this account hand-trades the same strikes the
+    algo picks, ~100 orders a day.
+    """
+    broker = _ReportingBroker(report=[])
+    orch = _orchestrator(engine, broker)
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+    # Make the symbol relevant, the way a leg we actually hold does.
+    orch.orders.submit(make_order_request(client_tag="held-sat", price="100"))
+    handler.handle_message(order_update("B1", status="complete", quantity=75, avg="100"))
+
+    now = datetime.now(UTC)
+    stale_at = int((now - timedelta(seconds=60)).timestamp() * 1e9)
+    for i in range(stale_entries):
+        handler.handle_message(
+            order_update(f"HAND-{i}", status="complete", quantity=75, at=stale_at)
+        )
+
+    _arm_ambiguity_at(orch, now - timedelta(seconds=10))
+
+    with capture_logs() as logs:
+        handler.handle_message(
+            order_update("GENUINE", status="complete", quantity=75,
+                         at=int((now - timedelta(seconds=5)).timestamp() * 1e9))
+        )
+
+    events = {e["event"] for e in logs}
+    assert "unknown_submit_absent_at_broker" not in events, (
+        f"{stale_entries} stale entries released the block while a real fill was in hand"
+    )
+    assert "unknown_submit_fill_unattributed_in_flight" in events
+    assert orch.risk.unknown_submits  # still blocked
+
+
+def test_the_newest_evidence_survives_a_full_bucket(engine):
+    """Evict-oldest, not drop-newest: the entry that matters is the one that just arrived."""
+    broker = _ReportingBroker(report=[])
+    orch = _orchestrator(engine, broker)
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+    orch.orders.submit(make_order_request(client_tag="held-evict", price="100"))
+    handler.handle_message(order_update("B1", status="complete", quantity=75, avg="100"))
+
+    for i in range(40):
+        handler.handle_message(order_update(f"H-{i}", status="complete", quantity=75))
+
+    bucket = orch._unattributed_fills["NIFTY25JAN23000CE"]
+    assert len(bucket) <= 16  # still bounded
+    assert bucket[-1].broker_order_id == "H-39"  # the newest frame is the one kept
+    assert "H-0" not in {r.broker_order_id for r in bucket}  # the oldest is the one dropped
+
+
+def test_dropping_evidence_at_the_cap_is_reported(engine):
+    """A silent drop at a cap is this branch's signature anti-goal. Throttled (1st and every
+    10th) because the feed can deliver these in a burst."""
+    broker = _ReportingBroker(report=[])
+    orch = _orchestrator(engine, broker)
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+    orch.orders.submit(make_order_request(client_tag="held-log", price="100"))
+    handler.handle_message(order_update("B1", status="complete", quantity=75, avg="100"))
+
+    with capture_logs() as logs:
+        for i in range(31):  # 16 fill the bucket, 15 more each evict one
+            handler.handle_message(order_update(f"L-{i}", status="complete", quantity=75))
+
+    evicted = [e for e in logs if e["event"] == "unattributed_fill_evidence_evicted"]
+    assert evicted, "the drop at the cap must not be silent"
+    assert [e["log_level"] for e in evicted] == ["warning"] * len(evicted)
+    assert len(evicted) == 2  # the 1st eviction and the 10th, not one per frame
+    assert evicted[0]["trading_symbol"] == "NIFTY25JAN23000CE"
+    assert evicted[0]["evicted_total"] == 1 and evicted[1]["evicted_total"] == 10
