@@ -37,6 +37,30 @@ class ChainQuote:
     greeks: Greeks | None = None
 
 
+MISSING_LEGS_REPORTED = 8  # enough to diagnose; a 22-leg list in every log line is noise
+
+
+@dataclass(frozen=True)
+class BandCoverage:
+    """Does the OI source actually driving the aggregate hold EVERY leg of the expected band?
+
+    ``expected`` counts the (strike, side) legs of the ATM ±``strike_window`` band as the manager
+    last re-windowed it (see ``chain_rewindowed``) -- NOT the legs that happen to be held.
+    Measuring against what is held is the defect this exists to catch: a feed that never ticked
+    half the band is perfectly self-consistent and reports a healthy-looking aggregate.
+
+    ``complete is False`` means the aggregate is derived from an incomplete band, so the CE-vs-PE
+    comparison is biased by whatever is absent. It does NOT mean the band is quiet: a strike
+    genuinely quoting 0 OI is PRESENT and counts toward ``present``.
+    """
+
+    source: str  # "rest" | "feed" -- the source aggregate_oi() reads
+    complete: bool
+    expected: int
+    present: int
+    missing: tuple[str, ...]  # absent/unreadable legs, e.g. ("23150CE",), capped for logging
+
+
 class OptionChainManager:
     def __init__(
         self,
@@ -69,6 +93,8 @@ class OptionChainManager:
         self._drift_consecutive = 0
         self.spot_rejections = 0  # index levels refused (unusable or implausible), all sources
         self._spot_reject_streak = 0
+        self.feed_coverage_blocks = 0  # ENTRIES refused: the fallback band was short (Task 11)
+        self._coverage_short_streak = 0
         self._rest_max_age = 3.0 * max(1, settings.chain_eval_seconds)
 
     # -- Index spot -> ATM window ------------------------------------------------------
@@ -296,7 +322,14 @@ class OptionChainManager:
 
         Uses the latest REST chain only while it is fresh AND still covers every strike of the live
         band on both sides (re-asserted on every read: ATM moves after adoption). Otherwise falls
-        back to the per-strike feed quotes (a never-ticked strike counts as 0 -- Task 11)."""
+        back to the per-strike feed quotes.
+
+        On that FALLBACK the sums are not self-describing: a strike the feed never ticked
+        contributes nothing and the totals come back looking exactly like a complete band. The
+        sums are deliberately left as they are -- an aggregate is not the place to invent a
+        sentinel -- and the completeness of the band is reported SEPARATELY by
+        :meth:`band_coverage`, which the entry decision goes through via
+        :meth:`check_entry_coverage` (Task 11)."""
         state = self._rest_state()
         if state == "fresh" and self._rest is not None and self._atm is not None:
             band = self._oi_band * self._step
@@ -322,6 +355,92 @@ class OptionChainManager:
         ce = sum(q.oi or 0 for q in in_band if q.instrument.option_type is OptionType.CE)
         pe = sum(q.oi or 0 for q in in_band if q.instrument.option_type is OptionType.PE)
         return ce, pe
+
+    # -- Band coverage (Task 11) -------------------------------------------------------
+
+    @staticmethod
+    def _leg_label(strike: Decimal, option_type: OptionType) -> str:
+        """``23150PE``. Integral strikes print as integers (a bare ``normalize()`` would render
+        Decimal("23000") as ``2.3E+4``, which nobody can grep for)."""
+        shown = strike.quantize(Decimal(1)) if strike == strike.to_integral_value() else strike
+        return f"{shown}{option_type.value}"
+
+    def _feed_oi_legs(self) -> set[tuple[Decimal, OptionType]]:
+        """The (strike, side) legs the feed holds a READABLE OI for.
+
+        ``oi is None`` -- a tick that carried no OI field at all, which this broker does send --
+        is an ABSENT value, not a zero, so that leg does not count as held. A genuine ``0``
+        does: a quiet strike is data, and refusing to trade on it would be a different bug.
+        """
+        return {
+            (q.instrument.strike, q.instrument.option_type)
+            for q in self._quotes.values()
+            if q.oi is not None
+        }
+
+    def band_coverage(self) -> BandCoverage:
+        """Does the source ``aggregate_oi`` currently reads cover the whole expected band?
+
+        PURE -- no counters, no logs -- so ``chain_health`` and the dashboard can ask on every
+        render. :meth:`check_entry_coverage` is the counted, throttled gate for the decision.
+
+        On ``rest`` this is complete by construction (a snapshot is adopted only when it covers
+        the band, and ``_rest_state`` re-asserts it), so the primary path is never gated here.
+        With no ATM the expected band is unknown, which is reported as NOT covered rather than
+        as vacuously complete.
+        """
+        source = self.oi_source
+        held: set[tuple[Decimal, OptionType]] | frozenset[tuple[Decimal, OptionType]]
+        if source == "rest" and self._rest is not None:
+            held = frozenset(self._rest[1])
+        else:
+            held = self._feed_oi_legs()
+        expected = [
+            (k, t) for k in self._band_strikes() for t in (OptionType.CE, OptionType.PE)
+        ]
+        missing = [self._leg_label(k, t) for k, t in expected if (k, t) not in held]
+        return BandCoverage(
+            source=source,
+            complete=bool(expected) and not missing,
+            expected=len(expected),
+            present=len(expected) - len(missing),
+            missing=tuple(missing[:MISSING_LEGS_REPORTED]),
+        )
+
+    def check_entry_coverage(self) -> BandCoverage:
+        """The gate a new ENTRY goes through: the same verdict, counted and logged when short.
+
+        Short coverage BLOCKS new entries (the caller refuses the signal): the primary path is
+        complete by construction, so a fallback is already an exceptional state -- stalling an
+        entry through a degraded window costs an opportunity, while a wrong-side short costs
+        money.
+
+        EXITS, square-off and the kill switch never call this. Gating an exit would trap a live
+        position behind a data problem, which is strictly worse than the disease.
+
+        The warning is throttled to the first and every tenth consecutive refusal, matching the
+        other chain counters: the OI timer fires every few seconds, and a warning per cycle
+        becomes wallpaper. ``feed_coverage_blocks`` counts every one regardless.
+        """
+        coverage = self.band_coverage()
+        if coverage.complete:
+            self._coverage_short_streak = 0
+            return coverage
+        self.feed_coverage_blocks += 1
+        self._coverage_short_streak += 1
+        n = self._coverage_short_streak
+        if n == 1 or n % 10 == 0:
+            log.warning(
+                "chain_feed_coverage_short", underlying=self._underlying.value,
+                source=coverage.source, atm=str(self._atm) if self._atm is not None else None,
+                expected=coverage.expected, present=coverage.present,
+                missing=list(coverage.missing), consecutive=n,
+                total=self.feed_coverage_blocks,
+                detail="the OI band is short of legs, so the CE-vs-PE comparison is biased by "
+                       "what is absent; NEW ENTRIES are refused until it is covered again. "
+                       "Exits, square-off and the kill switch are unaffected",
+            )
+        return coverage
 
     def vwap_for(self, instrument_token: str) -> Decimal | None:
         v = self._vwap.get(instrument_token)

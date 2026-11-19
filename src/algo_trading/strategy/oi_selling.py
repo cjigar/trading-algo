@@ -49,7 +49,12 @@ class OiSellingStrategy:
         self._chain.reset_session()
 
     def evaluate(self, now: datetime) -> list[Signal]:
-        """Produce at most one short signal from the current chain state, or none."""
+        """Produce at most one short signal from the current chain state, or none.
+
+        ENTRY path only. A refusal here stalls an opening short and nothing else: exits, the
+        square-off and the kill switch are driven from the tick/control paths and never call
+        this, so no refusal of this method can trap a live position.
+        """
         if not self.is_trading_day(now):
             return []
         atm = self._chain.atm
@@ -57,6 +62,16 @@ class OiSellingStrategy:
             return []
         ce_oi, pe_oi = self._chain.aggregate_oi()
         oi_source = self._chain.oi_source  # REST chain or the feed's (possibly biased) sums
+        # The sums alone cannot say whether the band they came from was whole: on the feed
+        # fallback a strike that never ticked contributes nothing and the totals look exactly
+        # like a complete band, which is how the dominant side gets picked wrong. Ask.
+        coverage = self._chain.check_entry_coverage()
+        if not coverage.complete:
+            # Counted as `feed_coverage_blocks` and logged (throttled) as
+            # `chain_feed_coverage_short` inside the call above -- deliberately NOT logged again
+            # here: one actionable event per condition per cycle, not two. This refuses a NEW
+            # short only; exits, square-off and the kill switch never reach this method.
+            return []
         if ce_oi == pe_oi:
             return []  # no dominant side
 
