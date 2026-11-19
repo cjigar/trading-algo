@@ -12,7 +12,7 @@ Responsibilities:
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import UTC
+from datetime import UTC, datetime
 
 from algo_trading.broker.base import BrokerClient, OrderRejected
 from algo_trading.broker.order_feed import normalize_order_event
@@ -29,7 +29,9 @@ FillCallback = Callable[[Trade], None]
 # :meth:`OrderManager._note_unknown_outcome`). The leg — not the caller's original request — is
 # what carries the ``client_tag`` the broker actually received, and that tag is the only key a
 # reconcile against ``order_report`` can match on.
-UnknownOutcomeCallback = Callable[[OrderRequest, BaseException], None]
+# ``submitted_at`` is the instant the broker call BEGAN (tz-aware UTC), not the instant it
+# failed: it bounds the window a reconcile may claim a broker order from.
+UnknownOutcomeCallback = Callable[[OrderRequest, BaseException, datetime], None]
 
 
 def split_for_freeze(quantity: int, lot_size: int, freeze_quantity: int) -> list[int]:
@@ -84,6 +86,9 @@ class OrderManager:
         # persist PENDING before the broker call -> idempotency anchor
         self._repo.record_new_order(leg)
         self._pending[leg.client_tag] = leg
+        # Stamped BEFORE the call, so an ambiguous failure knows when the order could first have
+        # reached the broker. Taking it after the failure would exclude the order we are hunting.
+        submitted_at = _utcnow()
         try:
             order_id = self._broker.place_order(leg)
         except OrderRejected as exc:
@@ -109,7 +114,7 @@ class OrderManager:
             # already be live. The order row stays PENDING (no broker id, no feed event), so
             # nothing downstream can see it — hence the hook, which the orchestrator uses to
             # block further entries for this instrument until order_report settles it.
-            self._note_unknown_outcome(leg, exc)
+            self._note_unknown_outcome(leg, exc, submitted_at)
             raise
         # acknowledged; further transitions arrive via the order feed / paper fills
         self.handle_event(
@@ -123,7 +128,9 @@ class OrderManager:
         )
         return order_id
 
-    def _note_unknown_outcome(self, leg: OrderRequest, exc: BaseException) -> None:
+    def _note_unknown_outcome(
+        self, leg: OrderRequest, exc: BaseException, submitted_at: datetime
+    ) -> None:
         """Announce a submit whose outcome the broker never confirmed, then notify the hook.
 
         Loud and never silent: this is the one failure where doing nothing can cost a duplicate
@@ -138,6 +145,7 @@ class OrderManager:
             quantity=leg.quantity,
             is_exit=leg.is_exit,
             error=str(exc),
+            submitted_at=submitted_at.isoformat(),
             detail="the broker may already hold this order; it is NOT re-sent. "
                    "Reconcile against order_report before entering this instrument again",
         )
@@ -151,6 +159,7 @@ class OrderManager:
                     "side": leg.side.value,
                     "quantity": leg.quantity,
                     "is_exit": leg.is_exit,
+                    "submitted_at": submitted_at,
                 },
             )
         except Exception:  # noqa: BLE001 - an audit write must not mask the broker error
@@ -158,7 +167,7 @@ class OrderManager:
         if self._on_unknown_outcome is None:
             return
         try:
-            self._on_unknown_outcome(leg, exc)
+            self._on_unknown_outcome(leg, exc, submitted_at)
         except Exception:  # noqa: BLE001 - must not mask the broker error the caller handles
             log.exception(
                 "unknown_outcome_hook_failed",
@@ -211,6 +220,12 @@ class OrderManager:
         except Exception as exc:  # noqa: BLE001
             log.warning("reconcile_order_report_failed", error=str(exc))
             report = []
+        if not isinstance(report, list):
+            # A malformed payload must not crash startup. KotakClient raises on an unreadable
+            # envelope, so this only catches a broker stand-in, but a reconcile that throws
+            # takes start_session() with it.
+            log.warning("reconcile_order_report_unusable", report_type=type(report).__name__)
+            report = []
         try:
             positions = self._broker.positions()
         except Exception as exc:  # noqa: BLE001
@@ -230,6 +245,9 @@ class OrderManager:
         applied = 0
         by_tag = {}
         for raw in report:
+            if not isinstance(raw, dict):
+                log.warning("reconcile_order_row_unusable", row_type=type(raw).__name__)
+                continue
             ev = normalize_order_event(raw)
             if ev is not None and ev.client_tag:
                 by_tag[ev.client_tag] = ev
@@ -249,7 +267,5 @@ class OrderManager:
         return summary
 
 
-def _utcnow():
-    from datetime import datetime
-
+def _utcnow() -> datetime:
     return datetime.now(UTC)

@@ -252,10 +252,36 @@ class KotakClient:
         return resp if isinstance(resp, dict) else {"data": resp}
 
     def order_report(self) -> list[dict]:
-        return self._as_list(self._call("order_report"))
+        return self._report_rows(self._call("order_report"), endpoint="order_report")
 
     def trade_report(self) -> list[dict]:
-        return self._as_list(self._call("trade_report"))
+        return self._report_rows(self._call("trade_report"), endpoint="trade_report")
+
+    @staticmethod
+    def _report_rows(resp: Any, *, endpoint: str) -> list[dict]:
+        """The rows of an order/trade report, or a BrokerError when the response is unreadable.
+
+        The live envelope (probed read-only against the real account) carries exactly
+        ``{'stat', 'data', 'stCode'}`` with ``data`` a list. ``_as_list`` must NOT be used here:
+        it maps ``None`` to ``[]`` and an error dict to ``[error_dict]``, so an unreadable
+        response reads back as "the broker holds no orders" -- or as one fabricated order. That
+        is the one answer these endpoints must never invent, because a caller deciding whether a
+        possibly-live order exists would release its entry block on it (see
+        ``Orchestrator._settle_unknown_submits``) and a trade-report snapshot would be WIPED
+        (``replace_broker_trades`` clears before inserting).
+
+        A valid envelope carrying zero rows is authoritative and returns ``[]``: that genuinely
+        means the account holds none, and it is what lets a blocked entry be released.
+        """
+        if isinstance(resp, list):
+            return [row for row in resp if isinstance(row, dict)]
+        if isinstance(resp, dict) and "stat" in resp and isinstance(resp.get("data"), list):
+            return [row for row in resp["data"] if isinstance(row, dict)]
+        raise BrokerError(
+            f"{endpoint} response is not a readable report envelope "
+            f"({type(resp).__name__}): {str(resp)[:200]!r}",
+            retryable=True,
+        )
 
     def historical_candles(
         self,

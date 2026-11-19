@@ -119,9 +119,11 @@ def _rm(engine, **overrides):
     return rm
 
 
-def _register(rm, symbol="NIFTY23200CE", tag="alg-0001"):
-    return rm.register_unknown_submit(trading_symbol=symbol, client_tag=tag, side="S",
-                                      quantity=75, error="Read timed out. (read timeout=10)")
+def _register(rm, symbol="NIFTY23200CE", tag="alg-0001", submitted_at=None):
+    return rm.register_unknown_submit(
+        trading_symbol=symbol, instrument_token=f"{symbol}-TOK", client_tag=tag, side="S",
+        quantity=75, error="Read timed out. (read timeout=10)",
+        submitted_at=submitted_at or datetime.now(UTC))
 
 
 def test_unknown_submit_blocks_entries_for_that_instrument_only(engine):
@@ -147,9 +149,16 @@ def test_unknown_submit_is_naive_utc_and_audited(engine):
     repo = Repository(engine)
     rm = RiskManager(_settings(), repo, PositionTracker())
     rm.start_session()
-    record = _register(rm)
+    began = datetime(2026, 11, 19, 9, 2, 5, tzinfo=UTC)
+    record = _register(rm, submitted_at=began)
     assert record.at.tzinfo is None  # naive UTC, as everything persisted here is
     assert record.at <= datetime.now(UTC).replace(tzinfo=None)
+    # submitted_at bounds the reconcile window, so a tz-aware instant must be CONVERTED to
+    # naive UTC, never stripped: stripping an IST value would move the window by 5h30m.
+    assert record.submitted_at == datetime(2026, 11, 19, 9, 2, 5)
+    assert _register(rm, symbol="NIFTY23300CE",
+                     submitted_at=datetime(2026, 11, 19, 14, 32, 5)).submitted_at == datetime(
+        2026, 11, 19, 14, 32, 5)  # a naive value is taken as UTC already
     kinds = {e.event_type for e in repo.audit_events()}
     assert "entry_blocked_unknown_submit" in kinds
 

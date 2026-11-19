@@ -9,9 +9,10 @@ poller (``Orchestrator.refresh_broker_account``).
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from zoneinfo import ZoneInfo
 
 # our-field -> candidate order-report column names (case-insensitive, first match wins)
 ORDER_FIELD_CANDIDATES: dict[str, list[str]] = {
@@ -105,20 +106,81 @@ def _parse_ts(v: Any) -> datetime | None:
     return None
 
 
-# Candidate columns carrying OUR client tag on an order-report row: the ``tag`` sent with
-# place_order, echoed back as ``usrOrdId`` on some endpoints and ``tag`` on others.
-ORDER_TAG_CANDIDATES = ["tag", "usrOrdId", "client_tag", "userOrderId"]
+# Candidate columns that can carry OUR place_order ``tag`` on an order-report row, best first.
+#
+# The LIVE response was probed read-only against the real account and carries NONE of the names
+# this list originally guessed (`tag`, `usrOrdId`, ...). Its tag-ish columns are `rmk` and
+# `exUsrInfo` -- the plausible landing spots for the ``tag`` our client sends -- plus the
+# per-order `GuiOrdId`. That could not be confirmed from the probe because every order in the
+# account that day came from the mobile app (`ordSrc=ADMINCPPAPI_MOB`), not through this API, so
+# ``order_row_tag`` reports WHICH column matched: one order placed through us settles it for good.
+# The originally-guessed names are kept at the end -- they cost nothing and cover an SDK that
+# does echo them.
+ORDER_TAG_CANDIDATES = [
+    "rmk", "exUsrInfo", "strategyCode", "GuiOrdId", "symOrdId",
+    "tag", "usrOrdId", "client_tag", "userOrderId",
+]
+
+# Values these columns carry when the broker means "nothing here". Treating one as a tag would
+# map every untagged row onto a single key and make an unmatched order look provably absent.
+_TAG_PLACEHOLDERS = frozenset({"na", "n/a", "none", "null", "-", "0"})
+
+# Where an order-report row carries the instrument token (absent from ORDER_FIELD_CANDIDATES,
+# which feeds the dashboard's order table and never needed it).
+ORDER_TOKEN_CANDIDATES = ["tok", "instrument_token", "token", "pSymbol"]
+
+# Kotak stamps report timestamps in IST wall-clock with NO offset.
+_IST = ZoneInfo("Asia/Kolkata")
 
 
-def order_row_tag(raw: dict) -> str:
-    """Our client tag as echoed on an order-report row, or ``""`` when it carries none.
+def order_row_tag(raw: dict) -> tuple[str, str]:
+    """``(tag, column)`` for the client tag an order-report row echoes, or ``("", "")``.
 
-    The empty string is load-bearing. A report whose rows carry no tag cannot prove that a
-    given order of OURS is absent, and a caller deciding whether a possibly-live order exists
-    has to fail closed on that rather than read absence into it.
+    The empty result is load-bearing. A report whose rows carry no tag cannot prove that a given
+    order of OURS is absent, and a caller deciding whether a possibly-live order exists has to
+    fail closed on that rather than read absence into it. ``column`` is returned so the matching
+    field can be logged: the live response's tag column is not yet confirmed, and one order
+    placed through this API will name it.
     """
-    value = _pick(raw, ORDER_TAG_CANDIDATES)
-    return "" if value is None else str(value).strip()
+    lower = {k.lower(): k for k in raw}
+    for cand in ORDER_TAG_CANDIDATES:
+        key = lower.get(cand.lower())
+        if key is None:
+            continue
+        text = "" if raw[key] is None else str(raw[key]).strip()
+        if text and text.lower() not in _TAG_PLACEHOLDERS:
+            return text, cand
+    return "", ""
+
+
+def order_row_time_utc(raw: dict) -> datetime | None:
+    """An order-report row's entry time as NAIVE UTC, or None when it cannot be read.
+
+    The stored value is IST wall-clock with no offset (``19-Nov-2026 14:32:05``), so it is
+    localized to Asia/Kolkata and converted. Comparing it to a UTC instant without converting
+    would be wrong by 5h30m in the direction that silently accepts rows from before the window.
+
+    A value carrying a time but no date is a parse failure, NOT midnight 1900: the latter is
+    earlier than every window and would refuse every row while looking like a successful read.
+    """
+    parsed = _parse_ts(_pick(raw, ORDER_FIELD_CANDIDATES["order_time"]))
+    if parsed is None or parsed.year < 2000:
+        return None
+    return parsed.replace(tzinfo=_IST).astimezone(UTC).replace(tzinfo=None)
+
+
+def order_row_identity(raw: dict) -> dict:
+    """What a time-window match needs from an order-report row.
+
+    ``at`` is naive UTC (or None when unreadable); ``side`` is normalized to ``B``/``S``.
+    """
+    return {
+        "instrument_token": str(_pick(raw, ORDER_TOKEN_CANDIDATES) or ""),
+        "trading_symbol": str(_pick(raw, ORDER_FIELD_CANDIDATES["trading_symbol"]) or ""),
+        "side": _norm_side(_pick(raw, ORDER_FIELD_CANDIDATES["side"])),
+        "quantity": _to_int(_pick(raw, ORDER_FIELD_CANDIDATES["quantity"])),
+        "at": order_row_time_utc(raw),
+    }
 
 
 def normalize_order_row(raw: dict) -> dict | None:

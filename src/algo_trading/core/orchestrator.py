@@ -18,7 +18,11 @@ from zoneinfo import ZoneInfo
 
 from algo_trading.broker.base import BrokerClient, OrderRejected
 from algo_trading.broker.order_feed import normalize_order_event
-from algo_trading.broker.report_normalize import normalize_position_row, order_row_tag
+from algo_trading.broker.report_normalize import (
+    normalize_position_row,
+    order_row_identity,
+    order_row_tag,
+)
 from algo_trading.config.secrets import KotakSecrets, load_secrets
 from algo_trading.config.settings import Settings, get_settings
 from algo_trading.core.events import EventBus, Topic
@@ -566,11 +570,11 @@ class Orchestrator:
         report: list[dict] | None = None
         try:
             report = self._broker.order_report()
-            for raw in report:
-                fields = normalize_order_row(raw)
+            for raw in report if isinstance(report, list) else []:
+                fields = normalize_order_row(raw) if isinstance(raw, dict) else None
                 if fields is not None:
                     self._repo.record_broker_order(fields)
-            summary["orders"] = len(report)
+            summary["orders"] = len(report) if isinstance(report, list) else 0
         except Exception:  # noqa: BLE001
             log.exception("broker_orders_refresh_failed")
 
@@ -614,81 +618,188 @@ class Orchestrator:
         """Settle unconfirmed writes against ``report``; ``None`` means the read FAILED.
 
         This is the ONLY path that releases an entry block armed by an ambiguous submit failure
-        — not a timer, not the next loop tick. It fails closed in every case where the report
-        cannot prove the order's fate, and each refusal to release is logged with its reason:
+        — not a timer, not the next loop tick. Two independent channels can identify our order,
+        because the live ``order_report`` is not known to echo our tag at all:
 
-          - read failed                 -> ``unknown_submit_reconcile_unavailable``
-          - rows carry no client tag    -> ``unknown_submit_reconcile_inconclusive``
-          - row found, still working    -> ``unknown_submit_live_at_broker``
-          - row found, unreadable       -> ``unknown_submit_row_unreadable``
+          1. **tag** — definitive. The row carries the ``tag`` we sent (see
+             ``report_normalize.ORDER_TAG_CANDIDATES``). Its fill is applied locally, so the
+             position tracker finally sees exposure the order feed never announced.
+          2. **time window** — probable. Same instrument, side and quantity, stamped at or after
+             the submit BEGAN. An order placed earlier cannot be ours, which is what stops this
+             claiming one of the orders placed by hand from the mobile app.
 
-        It releases only on proof: the order is absent, terminal-without-execution, or executed
-        (in which case the fill is applied, so the position tracker owns the exposure and
-        ``max_positions`` takes over).
+        The tag wins when both speak, and a disagreement is logged rather than averaged.
+
+        It fails closed wherever the report cannot prove the order's fate, each with its own
+        actionable event: ``unknown_submit_reconcile_unavailable`` (read failed),
+        ``unknown_submit_reconcile_inconclusive`` (neither channel usable),
+        ``unknown_submit_live_at_broker`` (found, still working),
+        ``unknown_submit_executed_unconfirmed`` (a window-only match that FILLED — real exposure
+        this cannot safely book) and ``unknown_submit_row_unreadable``.
         """
         pending = self._risk.unknown_submits
         if not pending:
             return {}
-        if report is None:
+        if not isinstance(report, list):
+            # None (the read raised) or any non-list. Never read "the broker holds no orders"
+            # into an unreadable answer: that would release a block on a possibly-live order.
             log.error("unknown_submit_reconcile_unavailable", pending=sorted(pending),
+                      report_type=type(report).__name__,
                       detail="order_report unreadable; entry blocks stay armed")
             return {}
 
-        rows_by_tag: dict[str, dict] = {}
-        for raw in report:
-            if not isinstance(raw, dict):
-                continue
-            tag = order_row_tag(raw)
+        rows = [raw for raw in report if isinstance(raw, dict)]
+        # tag -> (row, the column it came from). The column is carried per row, not globally:
+        # one live order placed through this API names where our tag actually lands.
+        rows_by_tag: dict[str, tuple[dict, str]] = {}
+        for raw in rows:
+            tag, column = order_row_tag(raw)
             if tag:
-                rows_by_tag[tag] = raw
+                rows_by_tag[tag] = (raw, column)
 
         released: dict[str, str] = {}
         for symbol, record in pending.items():
-            row = rows_by_tag.get(record.client_tag)
-            if row is None:
-                if report and not rows_by_tag:
-                    # The broker returned orders but none carries a tag we can match on, so this
-                    # order's ABSENCE is unproven. Fail closed: an unprovable absence must not
-                    # read as "safe to enter again".
-                    log.error("unknown_submit_reconcile_inconclusive", trading_symbol=symbol,
-                              client_tag=record.client_tag, report_rows=len(report),
-                              detail="order_report rows carry no client tag; cannot prove the "
-                                     "order is absent, so entries stay blocked")
-                    continue
-                log.warning("unknown_submit_absent_at_broker", trading_symbol=symbol,
-                            client_tag=record.client_tag, report_rows=len(report),
-                            detail="the broker holds no order with this tag; it never arrived")
-                self._close_unsent_order(record, "broker holds no order with this tag")
-                self._risk.resolve_unknown_submit(symbol, outcome="absent")
-                released[symbol] = "absent"
+            outcome = self._settle_one_unknown_submit(record, rows, rows_by_tag)
+            if outcome is None:
                 continue
+            self._risk.resolve_unknown_submit(symbol, outcome=outcome)
+            released[symbol] = outcome
+        return released
 
-            event = normalize_order_event(row)
+    def _settle_one_unknown_submit(
+        self,
+        record: UnknownSubmit,
+        rows: list[dict],
+        rows_by_tag: dict[str, tuple[dict, str]],
+    ) -> str | None:
+        """The settled outcome for one record, or None to keep its block armed."""
+        symbol = record.trading_symbol
+        tagged, tag_column = rows_by_tag.get(record.client_tag, (None, ""))
+        window = self._window_matches(record, rows)
+        window_usable = window is not None
+        candidates = window or []
+
+        if tagged is not None:
+            event = normalize_order_event(tagged)
             if event is None:
                 log.error("unknown_submit_row_unreadable", trading_symbol=symbol,
                           client_tag=record.client_tag,
-                          detail="the matching order_report row carries neither status nor tag; "
+                          detail="the tag-matched row carries neither status nor tag; "
                                  "entries stay blocked")
-                continue
+                return None
+            log.warning("unknown_submit_tag_matched", trading_symbol=symbol,
+                        client_tag=record.client_tag,
+                        matched_column=tag_column,
+                        state=event.state.value, broker_order_id=event.broker_order_id,
+                        detail="the broker echoed our tag; this is definitive")
+            if candidates and not any(
+                ev.broker_order_id == event.broker_order_id for ev in candidates
+            ):
+                log.warning("unknown_submit_channels_disagree", trading_symbol=symbol,
+                            client_tag=record.client_tag,
+                            tag_order_id=event.broker_order_id,
+                            window_order_ids=[ev.broker_order_id for ev in candidates],
+                            detail="the tag match wins; the window rows are not claimed")
             if event.client_tag == record.client_tag:
                 # Our order, identified by the tag we sent. Apply it so local state catches up:
                 # a fill recorded here reaches the position tracker, which is what makes
                 # max_positions able to see exposure the feed never announced.
                 self._orders.handle_event(event)
             if event.state is OrderState.FILLED or event.filled_quantity > 0:
-                outcome = "executed"
-            elif event.state in (OrderState.REJECTED, OrderState.CANCELLED):
-                outcome = "not_executed"
-            else:
+                return "executed"
+            if event.state in (OrderState.REJECTED, OrderState.CANCELLED):
+                return "not_executed"
+            log.error("unknown_submit_live_at_broker", trading_symbol=symbol,
+                      client_tag=record.client_tag, matched_by="tag",
+                      state=event.state.value, broker_order_id=event.broker_order_id,
+                      detail="the order DID reach the broker and is still working; entries for "
+                             "this instrument stay blocked")
+            return None
+
+        if candidates:
+            filled = [ev for ev in candidates
+                      if ev.state is OrderState.FILLED or ev.filled_quantity > 0]
+            if filled:
+                # Real exposure, but identified only by instrument/side/quantity-in-window. A
+                # trade is NOT invented from that: releasing without booking would leave
+                # open_position_count() at 0 and re-open the very duplicate this closes, and
+                # booking a trade we cannot attribute would corrupt the P&L. Hold and escalate.
+                log.error("unknown_submit_executed_unconfirmed", trading_symbol=symbol,
+                          client_tag=record.client_tag,
+                          broker_order_ids=[ev.broker_order_id for ev in filled],
+                          filled=[ev.filled_quantity for ev in filled],
+                          submitted_at=record.submitted_at.isoformat(),
+                          detail="an untagged order for this leg FILLED inside the submit "
+                                 "window. The position is real but cannot be attributed, so no "
+                                 "trade is booked and entries stay blocked. Reconcile by hand")
+                return None
+            working = [ev for ev in candidates if not ev.state.is_terminal]
+            if working:
                 log.error("unknown_submit_live_at_broker", trading_symbol=symbol,
-                          client_tag=record.client_tag, state=event.state.value,
-                          broker_order_id=event.broker_order_id,
-                          detail="the order DID reach the broker and is still working; entries "
-                                 "for this instrument stay blocked")
+                          client_tag=record.client_tag, matched_by="window",
+                          state=working[0].state.value,
+                          broker_order_ids=[ev.broker_order_id for ev in working],
+                          submitted_at=record.submitted_at.isoformat(),
+                          detail="an untagged order for this leg is working inside the submit "
+                                 "window; entries for this instrument stay blocked")
+                return None
+            log.warning("unknown_submit_window_terminal", trading_symbol=symbol,
+                        client_tag=record.client_tag,
+                        states=[ev.state.value for ev in candidates],
+                        detail="every order for this leg inside the submit window is terminal "
+                               "with nothing filled; no exposure exists")
+            return "not_executed"
+
+        if not rows_by_tag and not window_usable and rows:
+            # Neither channel works on a non-empty report: no row carries a tag, and none
+            # carries a readable order time. Absence is UNPROVEN, so fail closed.
+            log.error("unknown_submit_reconcile_inconclusive", trading_symbol=symbol,
+                      client_tag=record.client_tag, report_rows=len(rows),
+                      detail="order_report rows carry neither a client tag nor a readable order "
+                             "time; absence cannot be proven, so entries stay blocked")
+            return None
+
+        log.warning("unknown_submit_absent_at_broker", trading_symbol=symbol,
+                    client_tag=record.client_tag, report_rows=len(rows),
+                    tag_columns=sorted({col for _row, col in rows_by_tag.values()}),
+                    submitted_at=record.submitted_at.isoformat(),
+                    detail="the broker holds no order with this tag and none for this leg inside "
+                           "the submit window; it never arrived")
+        self._close_unsent_order(record, "broker holds no order for this leg in the window")
+        return "absent"
+
+    def _window_matches(self, record: UnknownSubmit, rows: list[dict]) -> list[OrderEvent] | None:
+        """Orders that could be ``record``'s, or None when the window cannot be evaluated.
+
+        A row qualifies on instrument + side + quantity AND an order time at or after the submit
+        began. ``None`` (no row carried a readable time) is distinct from ``[]`` (the window was
+        readable and empty): the first proves nothing, the second is evidence of absence.
+        """
+        readable = False
+        matches: list[OrderEvent] = []
+        # Broker stamps have ONE-SECOND resolution while submitted_at carries microseconds, so
+        # the window opens at the start of that second. Comparing them raw would refuse a row
+        # from the very second we submitted -- the likeliest row of all.
+        opened_at = record.submitted_at.replace(microsecond=0)
+        for raw in rows:
+            identity = order_row_identity(raw)
+            at = identity["at"]
+            if at is None:
                 continue
-            self._risk.resolve_unknown_submit(symbol, outcome=outcome)
-            released[symbol] = outcome
-        return released
+            readable = True
+            if at < opened_at:
+                continue  # placed before we started: it cannot be ours
+            if identity["side"] != record.side or identity["quantity"] != record.quantity:
+                continue
+            token, symbol = identity["instrument_token"], identity["trading_symbol"]
+            same_token = bool(token) and token == record.instrument_token
+            same_symbol = bool(symbol) and symbol.upper() == record.trading_symbol.upper()
+            if not (same_token or same_symbol):
+                continue
+            event = normalize_order_event(raw)
+            if event is not None:
+                matches.append(event)
+        return matches if readable else None
 
     def _close_unsent_order(self, record: UnknownSubmit, message: str) -> None:
         """Mark the local PENDING row terminal for an order the broker never received.
@@ -1226,7 +1337,9 @@ class Orchestrator:
                            "already be live at the broker")
         return False
 
-    def _on_unknown_submit_outcome(self, request: OrderRequest, exc: BaseException) -> None:
+    def _on_unknown_submit_outcome(
+        self, request: OrderRequest, exc: BaseException, submitted_at: datetime
+    ) -> None:
         """A submit whose outcome the broker never confirmed (the OrderManager hook).
 
         Arms an entry block scoped to that instrument. EXITS are deliberately not blocked: an
@@ -1243,10 +1356,12 @@ class Orchestrator:
             return
         self._risk.register_unknown_submit(
             trading_symbol=symbol,
+            instrument_token=request.instrument.instrument_token,
             client_tag=request.client_tag,
             side=request.side.value,
             quantity=request.quantity,
             error=str(exc),
+            submitted_at=submitted_at,
         )
 
     # -- Fills & exits -----------------------------------------------------------------

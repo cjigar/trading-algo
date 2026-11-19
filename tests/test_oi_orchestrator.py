@@ -527,9 +527,12 @@ def test_an_unconfirmed_write_reserves_the_position_budget(scrip, engine):
 
 
 def _arm_block(orch, symbol="NIFTY23200CE"):
+    from datetime import datetime as _dt
+
     return orch.risk.register_unknown_submit(
-        trading_symbol=symbol, client_tag="tag-unconfirmed", side="S", quantity=65,
-        error="Read timed out. (read timeout=10)")
+        trading_symbol=symbol, instrument_token="23200CE", client_tag="tag-unconfirmed",
+        side="S", quantity=65, error="Read timed out. (read timeout=10)",
+        submitted_at=_dt.now(UTC))
 
 
 def test_a_block_never_stops_the_vwap_cross_exit(scrip, engine):
@@ -616,3 +619,181 @@ def test_every_refusal_is_a_distinct_actionable_event(scrip, engine):
         orch.refresh_broker_account()
     assert {"unknown_submit_absent_at_broker", "unknown_submit_resolved"} <= {
         e["event"] for e in logs}
+
+
+# -- Fix round 1: the live envelope, the real tag columns, and the time-window match --------
+
+
+def _ist_stamp(when_utc, *, minutes=0):
+    """A naive-UTC instant as the broker's IST wall-clock string, shifted by ``minutes``.
+
+    Derived from the record rather than hard-coded: a fixed IST string would land before or
+    after the submit window depending on the hour the suite happens to run, silently inverting
+    what these tests assert.
+    """
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    moment = (when_utc + timedelta(minutes=minutes)).replace(tzinfo=UTC)
+    return moment.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d-%b-%Y %H:%M:%S")
+
+
+def _live_row(*, when, symbol="NIFTY23200CE", token="23200CE", side="S", qty=65, status="open",
+              filled=0, tag=None):
+    """An order-report row in the LIVE shape: no `tag`/`usrOrdId` column at all.
+
+    ``when`` is IST wall-clock, as the broker stamps it (build it with ``_ist_stamp``).
+    """
+    row = {"nOrdNo": "251119000012345", "exOrdId": "1795060609626487572",
+           "GuiOrdId": "ZXYTU-cc3d95bc-032b-4cab-aaf3-4ecb784c70f3", "symOrdId": "NA",
+           "exUsrInfo": "", "strategyCode": "", "rmk": "NA",
+           "trdSym": symbol, "tok": token, "trnsTp": side, "qty": str(qty),
+           "fldQty": str(filled), "avgPrc": "100", "ordSt": status, "ordDtTm": when,
+           "ordSrc": "ADMINCPPAPI_MOB"}
+    if tag is not None:
+        row["rmk"] = tag
+    return row
+
+
+def test_an_unreadable_report_object_holds_the_block(scrip, engine):
+    # Not a list and not a valid envelope: a read failure, never "the broker holds no orders".
+    broker = _AmbiguousBroker(report={"stat": "Ok", "data": "not a list"})
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+
+    orch.refresh_broker_account()
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1
+
+
+def test_window_match_holds_the_block_when_an_untagged_order_is_live(scrip, engine):
+    # The live response carries no tag column we can match on, so the tag channel is blind.
+    # An untagged order for the same leg, stamped after our submit began, is ours.
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    broker.report = [_live_row(qty=record.quantity, status="open",
+                               when=_ist_stamp(record.submitted_at, minutes=1))]
+    orch.refresh_broker_account()
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1
+
+
+def test_window_match_refuses_an_order_stamped_before_the_submit_began(scrip, engine):
+    # Same leg, same quantity, but placed BEFORE we started: it cannot be ours. This is the
+    # account's real situation — 100 manual mobile-app trades for instruments we also trade.
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    broker.report = [_live_row(qty=record.quantity, status="open",
+                               when=_ist_stamp(record.submitted_at, minutes=-60))]
+    orch.refresh_broker_account()
+    assert orch.risk.unknown_submits == {}  # absence proven; the stale row is not claimed
+
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 2
+
+
+def test_window_match_ignores_a_different_leg_in_the_window(scrip, engine):
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    inside = _ist_stamp(record.submitted_at, minutes=1)
+    broker.report = [
+        _live_row(symbol="NIFTY23100PE", token="23100PE", qty=record.quantity, when=inside),
+        _live_row(qty=record.quantity + 25, when=inside),   # other quantity
+        _live_row(side="B", qty=record.quantity, when=inside),  # other side
+    ]
+    orch.refresh_broker_account()
+    assert orch.risk.unknown_submits == {}
+
+
+def test_window_match_releases_when_every_match_was_cancelled(scrip, engine):
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    broker.report = [_live_row(qty=record.quantity, status="cancelled",
+                               when=_ist_stamp(record.submitted_at, minutes=1))]
+    orch.refresh_broker_account()
+    assert orch.risk.unknown_submits == {}  # nothing executed -> no exposure
+
+
+def test_a_filled_untagged_window_match_holds_rather_than_inventing_a_trade(scrip, engine):
+    from structlog.testing import capture_logs
+
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    broker.report = [_live_row(qty=record.quantity, status="complete", filled=record.quantity,
+                               when=_ist_stamp(record.submitted_at, minutes=1))]
+    with capture_logs() as logs:
+        orch.refresh_broker_account()
+
+    # A probabilistic match must not book a trade. The exposure is real but unconfirmed, so the
+    # block HOLDS and a human is told, rather than releasing on a position nothing can see.
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+    assert len(orch.repo.trades_for_day()) == 0
+    assert "unknown_submit_executed_unconfirmed" in {e["event"] for e in logs}
+
+
+def test_the_tag_wins_over_the_window_and_the_matching_column_is_logged(scrip, engine):
+    from structlog.testing import capture_logs
+
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    inside = _ist_stamp(record.submitted_at, minutes=1)
+    broker.report = [
+        _live_row(qty=record.quantity, status="open", when=inside),  # window-only
+        _live_row(qty=record.quantity, status="cancelled", tag=record.client_tag, when=inside),
+    ]
+    with capture_logs() as logs:
+        orch.refresh_broker_account()
+
+    assert orch.risk.unknown_submits == {}  # the tag says cancelled: nothing executed
+    resolved = [e for e in logs if e["event"] == "unknown_submit_resolved"]
+    assert resolved and resolved[0]["outcome"] == "not_executed"
+    matched = [e for e in logs if e["event"] == "unknown_submit_tag_matched"]
+    assert matched and matched[0]["matched_column"] == "rmk"
+
+
+def test_an_untagged_report_with_no_timestamps_is_inconclusive(scrip, engine):
+    # Neither channel works: no tag column and no readable order time. Fail closed.
+    broker = _AmbiguousBroker(report=[{"nOrdNo": "B9", "trdSym": "NIFTY23200CE", "ordSt": "open"}])
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+
+    orch.refresh_broker_account()
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+
+
+def test_window_includes_an_order_stamped_in_the_same_second_as_the_submit(scrip, engine):
+    # Broker stamps have one-second resolution; submitted_at has microseconds. Comparing them
+    # raw refuses a row from the very second we submitted — the likeliest row of all.
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+    assert record.submitted_at.microsecond > 0, "sub-second precision is what makes this bite"
+
+    broker.report = [_live_row(qty=record.quantity, status="open",
+                               when=_ist_stamp(record.submitted_at))]  # truncated to the second
+    orch.refresh_broker_account()
+
+    assert "NIFTY23200CE" in orch.risk.unknown_submits

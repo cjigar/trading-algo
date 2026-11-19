@@ -25,6 +25,11 @@ from algo_trading.persistence.repositories import Repository
 log = get_logger("risk")
 
 
+def _naive_utc(dt: datetime) -> datetime:
+    """A datetime as naive UTC. A tz-aware value is converted; a naive one is assumed UTC."""
+    return dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo is not None else dt
+
+
 @dataclass(frozen=True)
 class RiskDecision:
     """A pre-trade verdict. ``code`` classifies a refusal so callers can tell an ordinary limit
@@ -51,14 +56,21 @@ class UnknownSubmit:
     against the broker's ``order_report`` settles it, this record is the ONLY evidence that the
     exposure might exist.
 
-    ``at`` is naive UTC, matching the persistence convention for every datetime in this system.
+    ``submitted_at`` is the instant the submit BEGAN -- not the instant it failed. It bounds the
+    window a reconcile may claim an order from: a broker row stamped before it cannot be ours.
+    That distinction matters because this account also carries orders placed by hand from the
+    mobile app, for the same instruments, and claiming one of those would be its own defect.
+
+    Both datetimes are naive UTC, matching the persistence convention for every datetime here.
     """
 
     trading_symbol: str
+    instrument_token: str
     client_tag: str
     side: str
     quantity: int
     error: str
+    submitted_at: datetime
     at: datetime
 
 
@@ -181,7 +193,15 @@ class RiskManager:
         return dict(self._unknown_submits)
 
     def register_unknown_submit(
-        self, *, trading_symbol: str, client_tag: str, side: str, quantity: int, error: str
+        self,
+        *,
+        trading_symbol: str,
+        instrument_token: str,
+        client_tag: str,
+        side: str,
+        quantity: int,
+        error: str,
+        submitted_at: datetime,
     ) -> UnknownSubmit:
         """Arm an ENTRY block scoped to ``trading_symbol`` after an ambiguous submit failure.
 
@@ -209,10 +229,12 @@ class RiskManager:
             return existing
         record = UnknownSubmit(
             trading_symbol=trading_symbol,
+            instrument_token=instrument_token,
             client_tag=client_tag,
             side=side,
             quantity=quantity,
             error=error,
+            submitted_at=_naive_utc(submitted_at),
             at=datetime.now(UTC).replace(tzinfo=None),  # naive UTC, as everything stored is
         )
         self._unknown_submits[trading_symbol] = record
@@ -221,9 +243,11 @@ class RiskManager:
             error,
             {
                 "trading_symbol": trading_symbol,
+                "instrument_token": instrument_token,
                 "client_tag": client_tag,
                 "side": side,
                 "quantity": quantity,
+                "submitted_at": record.submitted_at,
                 "at": record.at,
             },
         )

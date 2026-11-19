@@ -608,3 +608,70 @@ def test_missing_method_is_not_retried():
     with pytest.raises(BrokerError) as ei:
         KotakClient(get_settings(), neo_client=_Neo())._call("place_order")
     assert ei.value.retryable is False
+
+
+# -- order_report envelope: "no orders" must be distinguishable from "unreadable" --------
+
+
+class _ReportNeo:
+    """NeoAPI stand-in replaying one canned ``order_report`` response."""
+
+    def __init__(self, resp) -> None:
+        self.resp = resp
+        self.calls = 0
+
+    def order_report(self):
+        self.calls += 1
+        return self.resp
+
+
+# The live envelope, probed read-only against the real account: exactly these top-level keys.
+def _envelope(rows):
+    return {"stat": "Ok", "data": rows, "stCode": 200}
+
+
+def _report_client(resp):
+    from algo_trading.broker.kotak_client import KotakClient as _KC
+
+    monkey = _KC(get_settings(), neo_client=_ReportNeo(resp))
+    monkey._call.retry.sleep = lambda _s: None  # type: ignore[attr-defined]
+    return monkey
+
+
+def test_order_report_returns_rows_from_the_live_envelope():
+    rows = [{"nOrdNo": "25111800000001", "trdSym": "NIFTY23200CE", "ordSt": "open"}]
+    assert _report_client(_envelope(rows)).order_report() == rows
+
+
+def test_order_report_treats_zero_rows_as_an_authoritative_empty_account():
+    # A valid envelope carrying no rows is PROOF that an order does not exist, so it must not
+    # look like a failure. This is what lets a blocked entry be released.
+    assert _report_client(_envelope([])).order_report() == []
+
+
+def test_order_report_accepts_a_bare_list():
+    rows = [{"nOrdNo": "1", "trdSym": "X"}]
+    assert _report_client(rows).order_report() == rows
+
+
+@pytest.mark.parametrize(
+    "resp",
+    [
+        None,                                   # transport gave us nothing
+        "Internal Server Error",                # an HTML/text error body
+        {"stat": "Ok", "data": "not a list"},   # envelope present, payload unusable
+        {"stat": "Not_Ok", "errMsg": "boom"},   # an error envelope with no data
+        {"data": [{"nOrdNo": "1"}]},            # no stat: not the documented envelope
+        42,
+    ],
+)
+def test_order_report_raises_rather_than_reporting_an_empty_account(resp):
+    # The dangerous case: _as_list(None) == [], which reads as "the broker holds no orders" and
+    # would release an entry block armed by an order that may be live.
+    from algo_trading.broker.base import BrokerError
+
+    client = _report_client(resp)
+    with pytest.raises(BrokerError) as ei:
+        client.order_report()
+    assert not isinstance(ei.value, OrderRejected)
+    assert "order_report" in str(ei.value)

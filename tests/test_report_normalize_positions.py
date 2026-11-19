@@ -64,17 +64,90 @@ def test_missing_trading_symbol_returns_none():
 def test_order_row_tag_reads_every_candidate_column_case_insensitively():
     from algo_trading.broker.report_normalize import order_row_tag
 
-    assert order_row_tag({"tag": "alg-1"}) == "alg-1"
-    assert order_row_tag({"usrOrdId": " alg-2 "}) == "alg-2"
-    assert order_row_tag({"USRORDID": "alg-3"}) == "alg-3"
-    assert order_row_tag({"client_tag": "alg-4"}) == "alg-4"
-    assert order_row_tag({"tag": "alg-5", "usrOrdId": "alg-6"}) == "alg-5"  # first match wins
+    assert order_row_tag({"tag": "alg-1"}) == ("alg-1", "tag")
+    assert order_row_tag({"usrOrdId": " alg-2 "}) == ("alg-2", "usrOrdId")
+    assert order_row_tag({"USRORDID": "alg-3"}) == ("alg-3", "usrOrdId")
+    assert order_row_tag({"client_tag": "alg-4"}) == ("alg-4", "client_tag")
+    # Candidate order decides, not the row's key order: rmk/exUsrInfo outrank the guessed names.
+    assert order_row_tag({"tag": "alg-5", "rmk": "alg-6"}) == ("alg-6", "rmk")
 
 
 def test_order_row_tag_is_empty_when_the_row_carries_none():
     # Load-bearing: a row with no tag cannot prove one of OUR orders is absent.
     from algo_trading.broker.report_normalize import order_row_tag
 
-    assert order_row_tag({"nOrdNo": "B1", "trdSym": "NIFTY23200CE"}) == ""
-    assert order_row_tag({"tag": None}) == ""
-    assert order_row_tag({"tag": ""}) == ""
+    assert order_row_tag({"nOrdNo": "B1", "trdSym": "NIFTY23200CE"}) == ("", "")
+    assert order_row_tag({"tag": None}) == ("", "")
+    assert order_row_tag({"tag": ""}) == ("", "")
+
+
+# -- Fix round 1: the fields the LIVE order_report actually carries -------------------------
+
+# One row in the shape probed read-only against the real account. None of `tag`, `usrOrdId`,
+# `client_tag` or `userOrderId` exists on it; `rmk` and `exUsrInfo` are where our place_order
+# `tag` plausibly lands, and `GuiOrdId` is per-order.
+_LIVE_ROW = {
+    "exOrdId": "1795060609626487572",
+    "nOrdNo": "251119000012345",
+    "GuiOrdId": "ZXYTU-cc3d95bc-032b-4cab-aaf3-4ecb784c70f3",
+    "symOrdId": "NA",
+    "exUsrInfo": "",
+    "strategyCode": "",
+    "rmk": "NA",
+    "trdSym": "NIFTY23200CE",
+    "tok": "43210",
+    "trnsTp": "S",
+    "qty": "75",
+    "fldQty": "0",
+    "ordSt": "open",
+    "ordDtTm": "19-Nov-2026 14:32:05",
+    "ordSrc": "ADMINCPPAPI_MOB",
+}
+
+
+def test_order_row_tag_reads_the_live_responses_candidates():
+    from algo_trading.broker.report_normalize import order_row_tag
+
+    assert order_row_tag({**_LIVE_ROW, "rmk": "alg-1"}) == ("alg-1", "rmk")
+    assert order_row_tag({**_LIVE_ROW, "rmk": "", "exUsrInfo": "alg-2"}) == ("alg-2", "exUsrInfo")
+    # Falls back to the per-order GUI id only after the tag-bearing fields are exhausted.
+    assert order_row_tag({**_LIVE_ROW, "rmk": "", "exUsrInfo": ""}) == (
+        "ZXYTU-cc3d95bc-032b-4cab-aaf3-4ecb784c70f3", "GuiOrdId")
+    # "NA" is the broker's placeholder, not a tag.
+    assert order_row_tag({"rmk": "NA", "symOrdId": "NA"}) == ("", "")
+
+
+def test_order_row_time_is_converted_from_ist_to_naive_utc():
+    from datetime import datetime
+
+    from algo_trading.broker.report_normalize import order_row_time_utc
+
+    # Kotak stamps IST wall-clock with no offset. Comparing it to a UTC instant without
+    # converting would be wrong by 5h30m in the direction that silently accepts stale rows.
+    assert order_row_time_utc(_LIVE_ROW) == datetime(2026, 11, 19, 9, 2, 5)
+    assert order_row_time_utc({"ordEntTm": "2026-11-19 14:32:05"}) == datetime(
+        2026, 11, 19, 9, 2, 5)
+
+
+def test_order_row_time_is_none_when_it_cannot_be_read():
+    from algo_trading.broker.report_normalize import order_row_time_utc
+
+    assert order_row_time_utc({}) is None
+    assert order_row_time_utc({"ordDtTm": ""}) is None
+    assert order_row_time_utc({"ordDtTm": "garbage"}) is None
+    # A time with no date would parse to 1900-01-01 and refuse every row in the window.
+    assert order_row_time_utc({"ordDtTm": "14:32:05"}) is None
+
+
+def test_order_row_identity_carries_what_a_window_match_needs():
+    from datetime import datetime
+
+    from algo_trading.broker.report_normalize import order_row_identity
+
+    assert order_row_identity(_LIVE_ROW) == {
+        "instrument_token": "43210",
+        "trading_symbol": "NIFTY23200CE",
+        "side": "S",
+        "quantity": 75,
+        "at": datetime(2026, 11, 19, 9, 2, 5),
+    }
