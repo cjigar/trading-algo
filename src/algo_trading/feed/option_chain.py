@@ -14,6 +14,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 
 from algo_trading.analytics.greeks import Greeks, compute_greeks, implied_forward, year_fraction
@@ -93,8 +94,12 @@ class OptionChainManager:
         self._drift_consecutive = 0
         self.spot_rejections = 0  # index levels refused (unusable or implausible), all sources
         self._spot_reject_streak = 0
-        self.feed_coverage_blocks = 0  # ENTRIES refused: the fallback band was short (Task 11)
-        self._coverage_short_streak = 0
+        # Entry EVALUATIONS refused because the band was short (Task 11). Not strictly
+        # "entries lost": the gate runs before the CE-vs-PE tie check, so a cycle that
+        # would have produced no signal anyway still counts one.
+        self.feed_coverage_blocks = 0  # cumulative, all day
+        self.coverage_short_streak = 0  # consecutive, reset on a covered read
+        self._expiry_cache: tuple[date, date | None] | None = None
         self._rest_max_age = 3.0 * max(1, settings.chain_eval_seconds)
 
     # -- Index spot -> ATM window ------------------------------------------------------
@@ -186,6 +191,13 @@ class OptionChainManager:
         for token in list(self._chain):
             if token not in desired_by_token:
                 self._chain.pop(token, None)
+                # The QUOTE goes with it. An untracked token can never tick again, so a quote
+                # left here is frozen data that would answer for its leg if the band ever
+                # returned to that strike -- coverage asks "is the leg there?", and a frozen
+                # leg would answer yes forever. `_vwap`/`_last_volume` deliberately STAY: an
+                # open short's VWAP-cross exit reads them, and that is the "leave any position
+                # feeds alone" half of this prune.
+                self._quotes.pop(token, None)
         if new_tokens:
             log.info("chain_rewindowed", atm=str(self._atm), subscribed=len(new_tokens),
                      window_size=len(self._chain))
@@ -365,17 +377,42 @@ class OptionChainManager:
         shown = strike.quantize(Decimal(1)) if strike == strike.to_integral_value() else strike
         return f"{shown}{option_type.value}"
 
+    def _expected_expiry(self) -> date | None:
+        """The current-week expiry, cached per calendar day.
+
+        ``current_week_expiry`` rescans the whole scrip master, and coverage is read on every
+        evaluation and every health render, so the answer is memoised against ``date.today()``.
+        Keying the cache on the date is also what makes it re-resolve across a weekly roll
+        without anything having to invalidate it.
+        """
+        today = date.today()
+        if self._expiry_cache is None or self._expiry_cache[0] != today:
+            self._expiry_cache = (today, self._resolver.current_week_expiry(self._underlying))
+        return self._expiry_cache[1]
+
     def _feed_oi_legs(self) -> set[tuple[Decimal, OptionType]]:
-        """The (strike, side) legs the feed holds a READABLE OI for.
+        """The (strike, side) legs the feed holds a READABLE OI for, ON THE EXPECTED EXPIRY.
 
         ``oi is None`` -- a tick that carried no OI field at all, which this broker does send --
         is an ABSENT value, not a zero, so that leg does not count as held. A genuine ``0``
         does: a quiet strike is data, and refusing to trade on it would be a different bug.
+
+        The expiry is part of the leg's identity, not decoration. ``_quotes`` is keyed by token
+        while coverage is keyed by (strike, side), so without this a weekly roll in a
+        restart-free process lets LAST week's expired contracts answer for this week's band:
+        the gate would pass on entirely dead data and the aggregate would sum a dead expiry's
+        open interest. ``_rewindow`` and ``reset_session`` both prune ``_quotes`` as well, but
+        this makes the verdict correct by construction rather than correct because something
+        remembered to prune. An unresolvable expected expiry FAILS CLOSED -- nothing counts as
+        held -- matching ``apply_chain_snapshot``, which rejects rather than skips.
         """
+        want = self._expected_expiry()
+        if want is None:
+            return set()
         return {
             (q.instrument.strike, q.instrument.option_type)
             for q in self._quotes.values()
-            if q.oi is not None
+            if q.oi is not None and q.instrument.expiry == want
         }
 
     def band_coverage(self) -> BandCoverage:
@@ -424,11 +461,11 @@ class OptionChainManager:
         """
         coverage = self.band_coverage()
         if coverage.complete:
-            self._coverage_short_streak = 0
+            self.coverage_short_streak = 0
             return coverage
         self.feed_coverage_blocks += 1
-        self._coverage_short_streak += 1
-        n = self._coverage_short_streak
+        self.coverage_short_streak += 1
+        n = self.coverage_short_streak
         if n == 1 or n % 10 == 0:
             log.warning(
                 "chain_feed_coverage_short", underlying=self._underlying.value,
@@ -451,6 +488,10 @@ class OptionChainManager:
         return q.greeks if q else None
 
     def reset_session(self) -> None:
+        # The quotes go too. A weekly expiry roll happens overnight, and this runs again at each
+        # market open, so carrying yesterday's OI into a new session is how a DEAD expiry's open
+        # interest would be summed into today's entry decision.
+        self._quotes.clear()
         for v in self._vwap.values():
             v.reset()
         self._last_volume.clear()

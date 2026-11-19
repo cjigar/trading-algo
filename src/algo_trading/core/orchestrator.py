@@ -1277,8 +1277,10 @@ class Orchestrator:
         ``band_covered`` is the degraded mode's own health: on the feed fallback the OI sums
         look identical whether the band is whole or half-missing, so "is the number the
         decision is made from complete?" has to be answerable from here, not only from the logs.
-        ``coverage_blocks`` counts the ENTRIES that refusal has cost -- a block that nobody can
-        see is the failure mode this branch exists to remove.
+        ``coverage_blocks`` / ``coverage_blocks_total`` are the consecutive-and-cumulative pair
+        the neighbouring ``refresh_failures`` uses: the streak answers "is it short right now,
+        and for how long", the total answers "what has it cost today". A block nobody can see is
+        the failure mode this branch exists to remove.
 
         The spot is reported because it is now the ONLY ATM input in the system: "is the one
         input everything depends on still arriving?" has to be answerable from here. ``spot`` is
@@ -1297,7 +1299,8 @@ class Orchestrator:
                 "refresh_failures_total": self.chain_refresh_failures_total.get(u, 0),
                 "band_drift_fallbacks": chain.band_drift_fallbacks,
                 "band_covered": chain.band_coverage().complete,
-                "coverage_blocks": chain.feed_coverage_blocks,
+                "coverage_blocks": chain.coverage_short_streak,
+                "coverage_blocks_total": chain.feed_coverage_blocks,
                 "spot": str(spot.ltp) if spot is not None else None,
                 "spot_age_s": round(now - spot.at, 1) if spot is not None else None,
             }

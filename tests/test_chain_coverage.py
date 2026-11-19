@@ -23,6 +23,7 @@ from decimal import Decimal
 import pandas as pd
 import pytest
 import structlog
+from freezegun import freeze_time
 
 from algo_trading.config.settings import get_settings
 from algo_trading.core.orchestrator import Orchestrator
@@ -308,6 +309,7 @@ def _oi_settings():
     object.__setattr__(s, "market_holidays", [])
     object.__setattr__(s, "max_positions", 1)
     object.__setattr__(s, "snapshot_min_interval_seconds", 0)
+    object.__setattr__(s, "daily_loss_cap", Decimal("5000"))
     return s
 
 
@@ -365,16 +367,39 @@ def test_short_coverage_never_blocks_a_vwap_exit_on_the_held_symbol(scrip, engin
     assert len(trades) == 2 and {t.side for t in trades} == {Side.SELL, Side.BUY}
 
 
-def test_short_coverage_never_blocks_a_square_off_or_the_kill_switch(scrip, engine):
+def test_short_coverage_never_blocks_the_kill_switch_in_a_triggering_state(scrip, engine):
+    """The kill switch must FIRE on a broken band, not merely be reachable: the short is driven
+    past the daily loss cap while coverage is short, so `evaluate_kill_switch` is evaluated in a
+    genuinely triggering state rather than a halt being asserted by hand."""
     orch = _orch(scrip, engine)
     _feed_orch(orch)
     orch.evaluate_oi(now=FRIDAY)
     assert orch.positions.open_position_count() == 1
 
     _break_coverage(orch)
-    orch.risk.manual_halt("kill switch")
+    # Short 75 @ ~100; at 180 the day P&L is (100-180)*75 = -6000, past the 5000 cap. No VWAP
+    # exit can pre-empt it: the short never dipped below VWAP, so the cross is unarmed.
+    orch.publish_tick(_opt_tick("23200CE", 5000, ltp="180"))
+    assert orch.positions.open_position_count() == 1  # still open: the halt does not flatten
+
+    assert orch.risk.evaluate_kill_switch() is True  # fired, on a band that cannot be covered
     assert orch.risk.is_halted() is True
+
     orch.square_off_all("kill switch")
+    assert orch.positions.open_position_count() == 0
+    assert len(orch.repo.trades_for_day()) == 2  # sell-to-open + buy-to-close
+
+
+def test_short_coverage_never_blocks_a_manual_square_off(scrip, engine):
+    orch = _orch(scrip, engine)
+    _feed_orch(orch)
+    orch.evaluate_oi(now=FRIDAY)
+    assert orch.positions.open_position_count() == 1
+
+    _break_coverage(orch)
+    orch.risk.manual_halt("dashboard stop")
+    assert orch.risk.is_halted() is True
+    orch.square_off_all("dashboard stop")
 
     assert orch.positions.open_position_count() == 0
     assert len(orch.repo.trades_for_day()) == 2  # sell-to-open + buy-to-close
@@ -404,3 +429,162 @@ def test_chain_health_reports_coverage(scrip, engine):
     h = orch.chain_health()["NIFTY"]
     assert h["band_covered"] is False
     assert h["coverage_blocks"] == 1
+
+
+# -- Fix round 1: a dead instrument must never masquerade as a covered leg -------------
+
+
+def _two_expiry_scrip():
+    """A master listing LAST week's expiry and THIS week's, so a roll can be forced."""
+    rows = []
+    for exp in ("2099-01-30", "2099-02-06"):
+        tag = exp.replace("-", "")
+        for k in range(22000, 24000, 50):
+            for ot in ("CE", "PE"):
+                rows.append({"pTrdSymbol": f"NIFTY{tag}{k}{ot}", "pSymbol": f"{k}{ot}-{tag}",
+                             "pSymbolName": "NIFTY", "pExpiryDate": exp, "dStrikePrice": k,
+                             "pOptionType": ot, "lLotSize": 75})
+    return ScripMaster.from_dataframe(pd.DataFrame(rows), ExchangeSegment.NSE_FO)
+
+
+def test_last_weeks_quotes_never_cover_the_band_after_an_expiry_roll():
+    """The signature failure class of this branch: the gate PASSING on entirely dead data.
+
+    `_quotes` is keyed by token and the coverage verdict is keyed by (strike, side), so after a
+    weekly roll in a restart-free process -- the normal case for a long-lived container -- last
+    week's expired legs would answer for this week's and `aggregate_oi` would sum the dead
+    expiry's open interest. A stale OI is at least a real number from the right strike; a
+    different instrument answering for the leg is not.
+    """
+    m = OptionChainManager(_settings(), WeeklyOptionResolver(_two_expiry_scrip()))
+    with freeze_time("2099-01-28"):  # last week: the 01-30 expiry is the current week
+        m.on_index_tick(_idx_tick("23050"))
+        for k in BAND:
+            for ot in ("CE", "PE"):
+                m.on_option_tick(_opt_tick(f"{k}{ot}-20990130", 100))
+        assert m.band_coverage().complete is True
+        assert m.aggregate_oi() == (300, 300)
+
+    with freeze_time("2099-02-02"):  # the roll: 02-06 is now the current week
+        cov = m.band_coverage()
+        assert cov.complete is False, "last week's expiry answered for this week's band"
+        assert cov.present == 0
+        assert set(cov.missing) == {f"{k}{ot}" for k in BAND for ot in ("CE", "PE")}
+
+
+def test_reset_session_drops_the_previous_sessions_quotes(scrip):
+    """A new session starts with no carried-over OI: the roll happens overnight, and
+    `start_session` is called again at each market open."""
+    m = _mgr(scrip)
+    _tick_band(m)
+    assert m.band_coverage().complete is True
+    m.reset_session()
+    cov = m.band_coverage()
+    assert cov.complete is False
+    assert cov.present == 0
+
+
+def test_a_quote_that_left_the_window_cannot_cover_the_band_when_it_returns(scrip):
+    """Coverage asks "is the leg there?", so an untracked quote that can no longer update must
+    not be left lying in `_quotes` to answer for the band later."""
+    m = _mgr(scrip)
+    _tick_band(m)
+    m.on_index_tick(_idx_tick("23400"))  # whole window moves away; nothing ticks there
+    assert m.chain_state() == []
+    m.on_index_tick(_idx_tick("23050"))  # and back: the old quotes are gone, not stale-present
+    cov = m.band_coverage()
+    assert cov.complete is False
+    assert cov.present == 0
+
+
+def test_an_open_shorts_vwap_survives_the_window_moving_away(scrip):
+    """The prune drops tracking state, NOT the per-option VWAP an open short's exit reads --
+    that is the "leave any position feeds alone" half of the rewindow."""
+    m = _mgr(scrip)
+    _tick_band(m)
+    assert m.vwap_for("23050CE") is not None
+    m.on_index_tick(_idx_tick("23400"))
+    assert m.vwap_for("23050CE") is not None
+
+
+# -- Fix round 1: a capture window narrower than the OI band is a config error ---------
+
+
+def test_a_capture_window_narrower_than_the_oi_band_is_refused():
+    """Those legs sit outside the capture window, so they can NEVER arrive: entries would stall
+    forever on a perfectly healthy feed, and the symptom is indistinguishable from the accepted
+    illiquid-band stall."""
+    from pydantic import ValidationError
+
+    from algo_trading.config.settings import Settings
+
+    with pytest.raises(ValidationError, match="chain_feed_window"):
+        Settings(strike_window=5, chain_feed_window=2)
+
+
+def test_a_capture_window_of_zero_still_means_track_the_oi_band():
+    from algo_trading.config.settings import Settings
+
+    s = Settings(strike_window=5, chain_feed_window=0)
+    assert s.feed_window() == 5
+
+
+def test_a_capture_window_at_least_the_oi_band_is_accepted():
+    from algo_trading.config.settings import Settings
+
+    assert Settings(strike_window=5, chain_feed_window=5).feed_window() == 5
+    assert Settings(strike_window=5, chain_feed_window=20).feed_window() == 20
+
+
+# -- Fix round 1: the counter ships as a pair, like its neighbours ---------------------
+
+
+def test_coverage_blocks_are_reported_as_consecutive_and_total(scrip):
+    m = _mgr(scrip)
+    _tick_band(m, skip={(23100, "PE")})
+    m.check_entry_coverage()
+    m.check_entry_coverage()
+    assert (m.coverage_short_streak, m.feed_coverage_blocks) == (2, 2)
+    m.on_option_tick(_opt_tick("23100PE", 100))
+    assert m.check_entry_coverage().complete is True
+    assert m.coverage_short_streak == 0  # not short RIGHT NOW ...
+    assert m.feed_coverage_blocks == 2  # ... but it cost two entries today
+
+
+def test_chain_health_reports_the_streak_and_the_total(scrip, engine):
+    orch = _orch(scrip, engine)
+    _feed_orch(orch, skip={(22800, "PE")})
+    orch.evaluate_oi(now=FRIDAY)
+    h = orch.chain_health()["NIFTY"]
+    assert h["coverage_blocks"] == 1  # consecutive, like refresh_failures
+    assert h["coverage_blocks_total"] == 1
+
+
+# -- Fix round 1: the reason quotes the source the VERDICT was made from --------------
+
+
+class _SourceDisagreeingChain:
+    """A chain whose standalone ``oi_source`` read disagrees with the verdict's own source.
+
+    Unreachable in production (both read the same state), which is exactly why it needs a test:
+    the reason string must quote the source the VERDICT was made from, so no future reorder can
+    make the log say ``rest`` about a feed-derived number.
+    """
+
+    atm = Decimal("23050")
+    oi_source = "rest"  # a third, separate read -- must NOT be what the reason quotes
+
+    def aggregate_oi(self):
+        return (5000, 1000)
+
+    def check_entry_coverage(self):
+        from algo_trading.feed.option_chain import BandCoverage
+
+        return BandCoverage(source="feed", complete=True, expected=22, present=22, missing=())
+
+
+def test_the_reason_quotes_the_verdicts_source_not_a_separate_read():
+    strat = OiSellingStrategy(_strategy_settings(), _SourceDisagreeingChain())
+    sigs = strat.evaluate(FRIDAY)
+    assert len(sigs) == 1
+    assert "[feed]" in sigs[0].reason

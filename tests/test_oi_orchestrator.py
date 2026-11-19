@@ -311,7 +311,7 @@ def test_chain_health_exposes_both_counters(scrip, engine):
     # band_covered is False with no ATM: an unknown band is never reported as covered.
     assert h["NIFTY"] == {"oi_source": "feed", "refresh_failures": 1, "refresh_failures_total": 1,
                           "band_drift_fallbacks": 0, "band_covered": False, "coverage_blocks": 0,
-                          "spot": None, "spot_age_s": None}
+                          "coverage_blocks_total": 0, "spot": None, "spot_age_s": None}
 
 
 # -- Task 9: the duplicate-entry window after an ambiguous submit failure -------------------

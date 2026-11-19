@@ -13,7 +13,7 @@ from datetime import time
 from decimal import Decimal
 from typing import Annotated
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from algo_trading.domain.enums import ProductType, StrikeSelection, TradingMode, Underlying
@@ -191,6 +191,31 @@ class Settings(BaseSettings):
     # Exchange freeze quantity: orders larger than this are split into multiple legs.
     # PLACEHOLDER — confirm the current per-underlying freeze qty with the exchange/operator.
     freeze_quantity: int = 1800
+
+    @model_validator(mode="after")
+    def _capture_window_covers_the_oi_band(self) -> Settings:
+        """A capture window narrower than the OI band is a CONFIG ERROR, not a runtime state.
+
+        ``feed_window()`` documents the invariant (view window >= OI band) but nothing enforced
+        it. Below the band, the outer legs of the band are never subscribed and never captured,
+        so they can NEVER arrive: ``band_coverage`` stays short on a perfectly healthy feed and
+        every entry is refused, permanently. Measured: ``strike_window=5`` with
+        ``chain_feed_window=2`` gives ``expected=22, present=10`` forever.
+
+        Failing at startup matters because the symptom is otherwise indistinguishable from the
+        accepted illiquid-band stall -- the same counter, the same event, for a cause no amount
+        of waiting can clear. ``0`` is untouched: it means "track the OI band", which covers it
+        by definition.
+        """
+        if 0 < self.chain_feed_window < self.strike_window:
+            raise ValueError(
+                f"chain_feed_window ({self.chain_feed_window}) is narrower than strike_window "
+                f"({self.strike_window}): the OI band's outer strikes would never be "
+                "subscribed, so option-chain coverage could never be satisfied and every entry "
+                "would be refused. Set chain_feed_window >= strike_window, or 0 to track the "
+                "OI band exactly."
+            )
+        return self
 
     @field_validator("database_url")
     @classmethod
