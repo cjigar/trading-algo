@@ -337,7 +337,18 @@ class Repository:
                     quantity=trade.quantity,
                     price=str(trade.price),
                     trading_day=_today_str(trading_day),
-                    timestamp=trade.timestamp,
+                    # Normalised, NOT bound raw. This column is `timestamp without time zone`
+                    # and the source is tz-AWARE: order_feed._frame_time returns
+                    # datetime.fromtimestamp(..., tz=UTC) / datetime.now(UTC), which flows into
+                    # OrderEvent.timestamp and then Trade.timestamp, and no validator strips
+                    # tzinfo. An aware value bound here is converted by the SERVER using its
+                    # TimeZone GUC, so every fill booked from the feed was correct only because
+                    # that GUC happened to be UTC -- nothing in docker-compose.yml or the
+                    # Dockerfile sets TZ/PGTZ, so it is the image default, one config line from
+                    # a silent +5:30 on every fill. _to_naive_utc leaves an already-naive value
+                    # (what _settle_tag_matched supplies via order_row_time_utc) untouched, so
+                    # both of the shapes this column legitimately holds now agree.
+                    timestamp=_to_naive_utc(trade.timestamp),
                     **_instrument_to_row_fields(trade.instrument),
                 )
             )

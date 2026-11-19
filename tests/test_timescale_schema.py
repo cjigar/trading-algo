@@ -7,7 +7,7 @@ their own throwaway database so the session database stays as the rest of the su
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import text
@@ -440,5 +440,95 @@ def test_naive_utc_anchor_columns_are_present_and_naive(fresh_db):
             if cols[(t, c)] != "timestamp without time zone"
         )
         assert not wrong, f"Anchor columns are not naive timestamps: {', '.join(wrong)}"
+    finally:
+        engine.dispose()
+
+
+def test_an_aware_timestamp_bound_by_record_trade_round_trips_unshifted(fresh_db):
+    """The drift guard the column-type sweep cannot give us.
+
+    ``upsert_nifty_candle`` normalises through ``_to_naive_utc``; ``record_trade`` bound
+    ``trade.timestamp`` RAW. Its source is tz-AWARE -- ``order_feed._frame_time`` returns
+    ``datetime.fromtimestamp(..., tz=UTC)`` or ``datetime.now(UTC)``, which flows into
+    ``OrderEvent.timestamp`` and then ``Trade.timestamp`` -- and no validator strips tzinfo.
+
+    Binding an aware value into ``timestamp without time zone`` is converted by the SERVER using
+    its ``TimeZone`` GUC, so every fill booked from the order feed was correct only because that
+    GUC happened to be UTC. Nothing in docker-compose.yml or the Dockerfile sets TZ/PGTZ, so it
+    is the image default: one config line from a silent +5:30 on every fill, which would corrupt
+    IST session bucketing, the ORB window and every age comparison.
+
+    The existing guards check column TYPES; this checks that an aware value is normalised BEFORE
+    binding, which is the half that was missing. Asserted with the session TZ set to IST, because
+    with it at UTC the bug is invisible.
+    """
+    from sqlalchemy import event
+
+    from algo_trading.domain.enums import Side
+    from algo_trading.domain.models import Trade
+    from tests.conftest import make_instrument
+
+    engine = create_engine_from_url(fresh_db, settings=SchemaTuning())
+
+    @event.listens_for(engine, "connect")
+    def _ist_session(dbapi_conn, _rec):  # the one config line that is all this ever needed
+        cur = dbapi_conn.cursor()
+        cur.execute("SET TIME ZONE 'Asia/Kolkata'")
+        cur.close()
+
+    # bootstrap_schema already pooled connections, and those predate the listener. Without this
+    # every session below reuses one at the server default and the guard passes vacuously.
+    engine.dispose()
+
+    try:
+        repo = Repository(engine)
+        aware = datetime(2026, 11, 19, 10, 22, 52, 587957, tzinfo=UTC)
+        day = date(2026, 11, 19)
+        repo.record_trade(
+            Trade(client_tag="tz-guard", broker_order_id="B1", instrument=make_instrument(),
+                  side=Side.BUY, quantity=75, price=Decimal("100"), timestamp=aware),
+            trading_day=day,
+        )
+
+        with engine.connect() as conn:
+            assert conn.execute(text("SHOW TimeZone")).scalar_one() == "Asia/Kolkata"
+            stored = conn.execute(
+                text("SELECT timestamp FROM trades WHERE client_tag = 'tz-guard'")
+            ).scalar_one()
+        assert stored == datetime(2026, 11, 19, 10, 22, 52, 587957), (
+            f"trades.timestamp stored {stored!r} for an aware {aware!r}. A tz-aware value bound "
+            "into a 'timestamp without time zone' column is shifted by the server's TimeZone "
+            "GUC. Normalise with _to_naive_utc BEFORE binding, as upsert_nifty_candle does."
+        )
+        assert stored.tzinfo is None
+
+        [trade] = repo.trades_for_day(trading_day=day)
+        assert trade.timestamp == datetime(2026, 11, 19, 10, 22, 52, 587957)
+    finally:
+        engine.dispose()
+
+
+def test_a_naive_timestamp_bound_by_record_trade_is_not_double_converted(fresh_db):
+    """The mirror-image bug. ``trades.timestamp`` legitimately holds BOTH shapes: naive from
+    ``_settle_tag_matched`` (via ``order_row_time_utc``) and aware from the feed. A naive value
+    is already UTC by this schema's convention and must be stored exactly as given, never
+    re-interpreted as local time."""
+    from algo_trading.domain.enums import Side
+    from algo_trading.domain.models import Trade
+    from tests.conftest import make_instrument
+
+    engine = create_engine_from_url(fresh_db, settings=SchemaTuning())
+    try:
+        repo = Repository(engine)
+        naive = datetime(2026, 11, 19, 10, 22, 52, 587957)
+        day = date(2026, 11, 19)
+        repo.record_trade(
+            Trade(client_tag="tz-naive", broker_order_id="B2", instrument=make_instrument(),
+                  side=Side.BUY, quantity=75, price=Decimal("100"), timestamp=naive),
+            trading_day=day,
+        )
+
+        [trade] = repo.trades_for_day(trading_day=day)
+        assert trade.timestamp == naive, f"a naive UTC value was re-interpreted: {trade.timestamp!r}"
     finally:
         engine.dispose()
