@@ -440,17 +440,28 @@ def test_an_order_frame_from_the_socket_is_attributed_and_published(coordinator)
     assert events[0].average_price == Decimal("88")
 
 
-def test_an_unattributable_fill_from_the_socket_reaches_the_hook(coordinator):
+def test_an_unattributable_fill_is_held_quietly_then_swept_by_the_loop_hook(coordinator):
+    """A fill with no mapping may still be claimed by a submit in flight, so it is held and NOT
+    reported. The escalation must not wait for the next frame either: on a silent feed the loop
+    hook (``ensure_order_feed``) is what sweeps it."""
     seen: list = []
     neo = FakeNeoV3()
-    coord, _ticks, events = coordinator(neo, on_unattributed=seen.append)
+    coord, _ticks, events = coordinator(
+        neo, order_tags=OrderTagRegistry(), on_unattributed=seen.append
+    )
     coord.start()
     assert wait_for(lambda: bool(neo.order_sockets) and neo.order_sockets[0].connected)
 
     neo.order_sockets[0].push(order_update("NOPE", status="complete", quantity=75))
 
-    assert wait_for(lambda: bool(seen))
-    assert seen[0].broker_order_id == "NOPE"
+    assert wait_for(lambda: coord._order_feed.held_order_ids() == {"NOPE"})
+    assert seen == []  # still claimable: not an incident yet
+    coord._order_feed._held_ttl = 0.0  # the hold window elapses
+
+    coord.ensure_order_feed()  # the loop hook, on a feed delivering nothing further
+
+    assert seen and seen[0].broker_order_id == "NOPE"
+    assert coord._order_feed.held_order_ids() == set()
     assert events == []  # never published as a tagless event
 
 

@@ -177,6 +177,11 @@ class Settings(BaseSettings):
     # Minimum gap between stale-feed reconnect attempts, so a quiet market or a broker-side
     # outage can never turn the watchdog into a reconnect loop.
     feed_recover_cooldown_seconds: int = 30
+    # Minimum gap between attempts to bring the ORDER feed back up. Separate from the quote
+    # feed's cadence above on purpose: that one is tuned against the market-data socket's connect
+    # budget, while this one governs the socket whose silence cannot be measured at all (no
+    # orders means no frames), so retuning one must not silently retune the other.
+    order_feed_retry_seconds: int = 30
     # If the feed stays stale this long *during the trading window* despite the watchdog's
     # resubscribes, the broker session itself is dead (e.g. the day-scoped token expired) and a
     # resubscribe cannot fix it. The loop then re-execs for a fresh login. Well above

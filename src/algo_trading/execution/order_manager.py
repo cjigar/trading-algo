@@ -69,6 +69,22 @@ class OrderManager:
         # (the orchestrator passes one registry to both); a private one keeps paper mode working.
         self._tags = tags if tags is not None else OrderTagRegistry()
 
+    def has_pending_for(self, *, trading_symbol: str = "", instrument_token: str = "") -> bool:
+        """Is a leg we submitted still unbooked for this instrument?
+
+        Read by the order feed's relevance gate: an unattributable fill on an instrument we have
+        a leg working on could be ours, which is what separates an incident from the account's
+        own hand-placed traffic.
+        """
+        symbol = trading_symbol.strip().upper()
+        token = instrument_token.strip()
+        for leg in list(self._pending.values()):
+            if symbol and leg.instrument.trading_symbol.upper() == symbol:
+                return True
+            if token and leg.instrument.instrument_token == token:
+                return True
+        return False
+
     @property
     def tags(self) -> OrderTagRegistry:
         """The ``broker_order_id -> client_tag`` map this manager writes at submit time."""
@@ -217,6 +233,15 @@ class OrderManager:
         """Record the trade for a fill. False when the order is not one we track locally."""
         request = self._pending.get(event.client_tag)
         if request is None:
+            if self._repo.trade_exists(event.client_tag):
+                # Already booked: _pending was popped when the first fill landed, so "booked"
+                # and "never tracked" looked identical. A broker resend or a feed reconnect makes
+                # a repeat frame routine, and answering False here reported an incident that had
+                # not happened ("no position exists for it and exits cannot arm").
+                log.info("fill_already_booked", client_tag=event.client_tag,
+                         broker_order_id=event.broker_order_id, filled=event.filled_quantity,
+                         detail="a repeat fill event for a trade already recorded; ignored")
+                return True
             # A fill for an order this process never held (e.g. reconciled externally, or after
             # a restart). Reported rather than swallowed: a caller deciding whether exposure is
             # now visible to the position tracker must be able to tell this apart from success.

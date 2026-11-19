@@ -17,8 +17,16 @@ from sqlalchemy import Engine, case, delete, func, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlmodel import Session, col, select
 
-from algo_trading.domain.enums import AlgoState, ExchangeSegment, OptionType, Side, Underlying
+from algo_trading.domain.enums import (
+    AlgoState,
+    ExchangeSegment,
+    OptionType,
+    OrderState,
+    Side,
+    Underlying,
+)
 from algo_trading.domain.models import Candle, Instrument, OrderEvent, OrderRequest, Trade
+from algo_trading.observability.logging import get_logger
 from algo_trading.persistence.bootstrap import CHAIN_AGG_VIEW, CHAIN_TABLE, agg_bucket_seconds
 from algo_trading.persistence.db import (
     AlgoStateRow,
@@ -92,6 +100,8 @@ ORDER BY instrument_token, at DESC
 """
 
 
+log = get_logger("persistence.repositories")
+
 @dataclass(frozen=True)
 class PnlSnapshot:
     """One periodic P&L reading taken by the trading loop, with the time it was taken."""
@@ -100,6 +110,15 @@ class PnlSnapshot:
     unrealized: Decimal
     total: Decimal
     at: datetime
+
+
+def _is_regression(current_state: str, incoming: OrderState) -> bool:
+    """True when ``incoming`` would move an order OUT of a terminal state."""
+    try:
+        current = OrderState(current_state)
+    except ValueError:  # an unknown string in the row: let the event through
+        return False
+    return current.is_terminal and not incoming.is_terminal
 
 
 def _today_str(trading_day: date | None = None) -> str:
@@ -216,9 +235,28 @@ class Repository:
             session.commit()
 
     def apply_order_event(self, event: OrderEvent) -> None:
-        """Update order state and append an immutable event row."""
+        """Update order state and append an immutable event row.
+
+        A TERMINAL state is final: a non-terminal event arriving afterwards (an out-of-order or
+        resent ``open`` frame for an order already FILLED) does not touch the row. Applying it
+        left a self-contradictory row -- ACKNOWLEDGED with ``filled_quantity`` still set -- back
+        inside ``open_orders()``, where nothing could ever clear it again, on the row that is the
+        record of a real fill. The event row is still appended either way: the feed said it, and
+        the audit trail is append-only.
+        """
         with Session(self._engine) as session:
             row = session.get(OrderRow, event.client_tag)
+            if row is not None and _is_regression(row.state, event.state):
+                log.warning(
+                    "order_state_regression_refused",
+                    client_tag=event.client_tag,
+                    broker_order_id=event.broker_order_id,
+                    current_state=row.state,
+                    refused_state=event.state.value,
+                    detail="an order already in a terminal state cannot go back to a working "
+                           "one; the row is unchanged and the event is recorded",
+                )
+                row = None
             if row is not None:
                 row.state = event.state.value
                 if event.broker_order_id:

@@ -153,7 +153,8 @@ def test_an_unattributable_fill_is_reported_loudly_and_offered_to_the_hook(engin
     events: list[OrderEvent] = []
     unattributed: list = []
     handler = OrderFeedHandler(
-        on_event=events.append, registry=registry, on_unattributed=unattributed.append
+        on_event=events.append, registry=registry, on_unattributed=unattributed.append,
+        held_ttl_seconds=0.0,  # nothing can claim it: escalate on this pass
     )
 
     with capture_logs() as logs:
@@ -200,9 +201,10 @@ def test_a_fill_whose_frame_beats_the_place_order_response_is_replayed(wiring):
     with capture_logs() as early:
         handler.handle_message(order_update("B1", status="complete", quantity=75, avg="99"))
     assert fills == []
-    assert "order_feed_fill_unattributable" in {
-        e["event"] for e in early if e["log_level"] == "error"
-    }
+    # held, not reported: it is still claimable, and reporting it would make every fast fill an
+    # incident (and, through the Task 9 hook, release an unrelated leg's block)
+    assert [e for e in early if e["log_level"] == "error"] == []
+    assert "order_feed_fill_held_for_attribution" in {e["event"] for e in early}
 
     with capture_logs() as late:
         om.submit(req)  # learns B1 -> t-race, which must replay the held frame
@@ -214,7 +216,8 @@ def test_a_fill_whose_frame_beats_the_place_order_response_is_replayed(wiring):
     assert "order_feed_fill_attributed_late" in {e["event"] for e in late}
 
 
-def test_a_held_frame_that_is_never_claimed_is_reported_when_it_expires(engine):
+def test_a_held_frame_that_is_never_claimed_is_reported_once_when_it_expires(engine):
+    """ONE error line per unclaimed fill, not one on arrival and another on expiry."""
     registry = OrderTagRegistry()
     events: list[OrderEvent] = []
     handler = OrderFeedHandler(on_event=events.append, registry=registry, held_ttl_seconds=0.0)
@@ -223,10 +226,11 @@ def test_a_held_frame_that_is_never_claimed_is_reported_when_it_expires(engine):
         handler.handle_message(order_update("Z7", status="complete", quantity=75))
         handler.prune_held()  # idempotent: the frame is reported once, not once per sweep
 
-    abandoned = [e for e in logs if e["event"] == "order_feed_fill_abandoned"]
-    assert len(abandoned) == 1
-    assert abandoned[0]["log_level"] == "error"
-    assert abandoned[0]["broker_order_id"] == "Z7"
+    errors = [e for e in logs if e["log_level"] == "error"]
+    assert len(errors) == 1
+    assert errors[0]["event"] == "order_feed_fill_unattributable"
+    assert errors[0]["broker_order_id"] == "Z7"
+    assert errors[0]["claimable"] is False
     assert events == []
 
 
@@ -365,7 +369,7 @@ def test_the_registry_resolver_failing_does_not_take_the_feed_down(engine):
 
     registry = OrderTagRegistry(resolver=boom)
     events: list[OrderEvent] = []
-    handler = OrderFeedHandler(on_event=events.append, registry=registry)
+    handler = OrderFeedHandler(on_event=events.append, registry=registry, held_ttl_seconds=0.0)
 
     with capture_logs() as logs:
         handler.handle_message(order_update("B1", status="complete", quantity=75))
@@ -481,46 +485,157 @@ def _arm_ambiguity(orch, *, symbol: str = "NIFTY25JAN23000CE", tag: str = "amb-1
     )
 
 
-def test_an_unattributable_fill_settles_an_open_ambiguity_through_task_nines_rule(engine):
-    """On an ambiguous submit we never got an order id, so the feed necessarily delivers one in
-    no map. The fill is used as a TRIGGER for the existing unknown-submit settlement — the
-    feed invents no second matcher, so the two mechanisms cannot disagree."""
-    broker = _ReportingBroker(report=[])  # the broker holds no such order: proven absent
+def _feed_handler(orch, **kwargs):
+    """The handler wired exactly as ``attach_live_feeds`` wires it."""
+    kwargs.setdefault("registry", orch.order_tags)
+    kwargs.setdefault("on_unattributed", orch._on_unattributed_order_fill)
+    kwargs.setdefault("relevance", orch._fill_could_be_ours)
+    return OrderFeedHandler(on_event=orch.publish_order_event, **kwargs)
+
+
+def test_an_unattributable_fill_blocks_the_absent_conclusion_for_that_leg(engine):
+    """A FILL IN HAND is evidence AGAINST absence, exactly as an unreadable in-window row is
+    (``0da71b1``). Releasing the block here would un-block a duplicate real-money entry while
+    the fill it cannot attribute goes unbooked — so the fill is passed as evidence, not as a
+    bare trigger, and ``absent`` becomes unreachable for that leg."""
+    broker = _ReportingBroker(report=[])  # the report says nothing: absence is NOT proven
     orch = _orchestrator(engine, broker)
-    handler = OrderFeedHandler(
-        on_event=orch.publish_order_event,
-        registry=orch.order_tags,
-        on_unattributed=orch._on_unattributed_order_fill,
-    )
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
     _arm_ambiguity(orch)
 
     with capture_logs() as logs:
         handler.handle_message(order_update("NOT-IN-ANY-MAP", status="complete", quantity=75))
 
-    assert broker.report_calls == 1  # settled now rather than waiting for the 5s poller
-    assert orch.risk.unknown_submits == {}  # released by Task 9's own rule
     kinds = {e["event"] for e in logs}
     assert "order_feed_fill_unattributable" in kinds  # still reported loudly
     assert "unattributed_fill_triggering_reconcile" in kinds
-    assert "unknown_submit_absent_at_broker" in kinds  # Task 9's event, not a new one
+    assert "unknown_submit_absent_at_broker" not in kinds  # the block must NOT be released
+    assert "NIFTY25JAN23000CE" in orch.risk.unknown_submits
+    assert "unknown_submit_fill_unattributed_in_flight" in kinds
+    assert [e["log_level"] for e in logs
+            if e["event"] == "unknown_submit_fill_unattributed_in_flight"] == ["error"]
+    # and the local row is NOT stamped "never reached the broker"
+    assert orch.repo.get_order_state("amb-1") is None
+
+
+def test_a_tag_confirmed_cancel_cannot_release_while_an_unattributable_fill_matches(engine):
+    """The tag is definitive about the order it names, but it cannot speak for a fill we are
+    holding for the same leg. 'Nothing executed' is a release; this refuses it."""
+    row = {
+        "nOrdNo": "B-TAGGED", "ordSt": "cancelled", "tag": "amb-1",
+        "trdSym": "NIFTY25JAN23000CE", "trnsTp": "B", "qty": 75, "fldQty": 0,
+    }
+    broker = _ReportingBroker(report=[row])
+    orch = _orchestrator(engine, broker)
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+    _arm_ambiguity(orch)
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("ANOTHER-ID", status="complete", quantity=75))
+
+    kinds = {e["event"] for e in logs}
+    assert "unknown_submit_tag_matched" in kinds  # Task 9 still ran its own rule
+    assert "unknown_submit_fill_unattributed_in_flight" in kinds
+    assert "NIFTY25JAN23000CE" in orch.risk.unknown_submits
+
+
+def test_an_early_fill_for_another_leg_never_reaches_the_hook(engine):
+    """The routine shape: leg B's fill merely beat its own place_order response. The handler
+    KNOWS it is holding that frame for replay, so it is not evidence of anything and must not
+    touch leg A's block — or every fast fill would release an unrelated leg as 'absent'."""
+    broker = _ReportingBroker(report=[])
+    orch = _orchestrator(engine, broker)
+    seen: list = []
+    handler = _feed_handler(orch, on_unattributed=seen.append)
+    _arm_ambiguity(orch)  # leg A is unconfirmed
+    leg_b = make_order_request(client_tag="leg-b", price="100")
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("B1", status="complete", quantity=75, avg="101"))
+        ids = orch.orders.submit(leg_b)  # the response lands a moment later -> replay
+
+    assert ids == ["B1"]
+    assert seen == []  # the hook never saw a frame that was still claimable
+    assert broker.report_calls == 0  # no order_report spent on a healthy fill
+    assert "NIFTY25JAN23000CE" in orch.risk.unknown_submits  # leg A untouched
+    kinds = {e["event"] for e in logs}
+    assert "order_feed_fill_unattributable" not in kinds
+    assert "order_feed_fill_attributed_late" in kinds
+    assert orch.repo.get_order_state("leg-b") == "FILLED"
+
+
+def test_a_held_fill_is_quiet_while_it_can_still_be_claimed(engine):
+    registry = OrderTagRegistry()
+    events: list[OrderEvent] = []
+    seen: list = []
+    handler = OrderFeedHandler(
+        on_event=events.append, registry=registry, on_unattributed=seen.append
+    )
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("B5", status="complete", quantity=75))
+
+    assert events == [] and seen == []
+    assert [e for e in logs if e["log_level"] == "error"] == []
+    assert "order_feed_fill_held_for_attribution" in {e["event"] for e in logs}
+
+
+def test_a_hand_placed_fill_is_not_an_incident(engine):
+    """~100 hand-placed orders a day on these instruments. Their fills are not ours, and an
+    ERROR per fill (plus one per expiry) would bury the one line that means 'a live position
+    has no stop' — the same disease as the old per-startup order_feed_unavailable."""
+    broker = _ReportingBroker()
+    orch = _orchestrator(engine, broker)
+    seen: list = []
+    handler = _feed_handler(orch, on_unattributed=seen.append, held_ttl_seconds=0.0)
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("HAND-1", status="complete", quantity=75))
+        handler.handle_message(order_update("HAND-2", status="complete", quantity=150))
+
+    assert seen == []  # nothing of ours it could belong to -> not an incident
+    assert [e for e in logs if e["log_level"] == "error"] == []
+    untracked = [e for e in logs if e["event"] == "order_feed_untracked_fill"]
+    assert len(untracked) == 2
+    assert broker.report_calls == 0
+
+
+def test_an_unattributable_fill_for_an_instrument_we_hold_is_an_incident(engine):
+    """Relevance is what separates noise from an incident: a fill on a leg we are short could be
+    ours, and a position we cannot see is a position without a stop."""
+    broker = _ReportingBroker()
+    orch = _orchestrator(engine, broker)
+    seen: list = []
+    handler = _feed_handler(orch, on_unattributed=seen.append, held_ttl_seconds=0.0)
+    # a real position of ours on that instrument
+    orch.orders.submit(make_order_request(client_tag="held-1", price="100"))
+    handler.handle_message(order_update("B1", status="complete", quantity=75, avg="100"))
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("SOMEONE-ELSE", status="complete", quantity=75))
+
+    assert len(seen) == 1
+    errors = [e for e in logs if e["event"] == "order_feed_fill_unattributable"]
+    assert len(errors) == 1 and errors[0]["log_level"] == "error"
 
 
 def test_an_unattributable_fill_with_no_open_ambiguity_costs_no_broker_read(engine):
-    """This account is also traded by hand, so most unattributable frames are not ours. With no
-    ambiguity open there is nothing to settle and the hard-rate-limited report is not read."""
+    """Relevant (we hold that instrument) but nothing is unconfirmed: there is nothing to settle,
+    so the hard-rate-limited report is not read — the error line is the whole report."""
     broker = _ReportingBroker()
     orch = _orchestrator(engine, broker)
-    handler = OrderFeedHandler(
-        on_event=orch.publish_order_event,
-        registry=orch.order_tags,
-        on_unattributed=orch._on_unattributed_order_fill,
-    )
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+    orch.orders.submit(make_order_request(client_tag="mine-1", price="100"))
+    handler.handle_message(order_update("B1", status="complete", quantity=75, avg="100"))
+    assert orch.positions.open_position_count() == 1
 
     with capture_logs() as logs:
         handler.handle_message(order_update("SOMEBODY-ELSE", status="complete", quantity=75))
 
     assert broker.report_calls == 0
-    assert "unattributed_fill_no_open_ambiguity" in {e["event"] for e in logs}
+    kinds = {e["event"] for e in logs}
+    assert "order_feed_fill_unattributable" in kinds
+    assert "unattributed_fill_no_open_ambiguity" in kinds
 
 
 def test_feed_driven_settlement_is_rate_limited(engine):
@@ -528,11 +643,7 @@ def test_feed_driven_settlement_is_rate_limited(engine):
     burst of reads. The 5s poller still settles whatever this defers."""
     broker = _ReportingBroker(report=[{"nOrdNo": "OTHER", "ordSt": "open"}])
     orch = _orchestrator(engine, broker)
-    handler = OrderFeedHandler(
-        on_event=orch.publish_order_event,
-        registry=orch.order_tags,
-        on_unattributed=orch._on_unattributed_order_fill,
-    )
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
     _arm_ambiguity(orch)
 
     handler.handle_message(order_update("X1", status="complete", quantity=75))
@@ -542,3 +653,150 @@ def test_feed_driven_settlement_is_rate_limited(engine):
     assert broker.report_calls == 1
     assert "unattributed_fill_settle_deferred" in {e["event"] for e in logs}
     assert "NIFTY25JAN23000CE" in orch.risk.unknown_submits  # still blocked: nothing proven
+
+
+# -- Fix round 1: state regression, duplicates, wire tags, stale mappings --------------
+
+
+def test_a_late_open_frame_cannot_regress_a_filled_order(wiring):
+    """A broker resend or an out-of-order frame must not turn a FILLED row back into a working
+    one: the row is the record of a real fill, and a regressed row re-enters ``open_orders()``
+    and never leaves (the only cleaner needs a tag the broker does not echo)."""
+    om, handler, fills, repo, _registry, _broker = wiring()
+    om.submit(make_order_request(client_tag="t-reg", price="100"))
+    handler.handle_message(order_update("B1", status="complete", quantity=75, avg="100"))
+    assert repo.get_order_state("t-reg") == "FILLED"
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("B1", status="open", quantity=75, filled=0))
+
+    assert repo.get_order_state("t-reg") == "FILLED"  # terminal states are final
+    assert [r.client_tag for r in repo.open_orders()] == []  # no ghost open order
+    refused = [e for e in logs if e["event"] == "order_state_regression_refused"]
+    assert len(refused) == 1 and refused[0]["log_level"] == "warning"
+    assert len(fills) == 1
+
+
+def test_a_terminal_to_terminal_transition_is_still_applied(engine):
+    """The guard refuses only a step BACKWARDS; a cancel after a reject, or a repeated terminal,
+    must still be recorded."""
+    repo = Repository(engine)
+    req = make_order_request(client_tag="t-term", price="100")
+    repo.record_new_order(req)
+    for state in (OrderState.REJECTED, OrderState.CANCELLED):
+        repo.apply_order_event(
+            OrderEvent(client_tag="t-term", broker_order_id="B1", state=state,
+                       timestamp=datetime.now(UTC), message="")
+        )
+    assert repo.get_order_state("t-term") == "CANCELLED"
+
+
+def test_a_duplicate_complete_frame_is_not_reported_as_an_unbooked_fill(wiring):
+    """A feed reconnect or broker resend makes this routine. ``_pending.pop`` made 'already
+    booked' indistinguishable from 'never tracked', so the second frame claimed a position was
+    unmanaged when it was not."""
+    om, handler, fills, repo, _registry, _broker = wiring()
+    om.submit(make_order_request(client_tag="t-dup", price="100"))
+    handler.handle_message(order_update("B1", status="complete", quantity=75, avg="100"))
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("B1", status="complete", quantity=75, avg="100"))
+
+    assert len(fills) == 1  # booked once
+    assert len(repo.trades_for_day()) == 1
+    kinds = {e["event"] for e in logs}
+    assert "order_feed_fill_not_booked" not in kinds
+    assert "fill_for_untracked_order" not in kinds
+    assert "fill_already_booked" in kinds
+
+
+def test_a_wire_tag_cannot_attribute_an_unmapped_frame(engine):
+    """``OrderData`` is ``extra="allow"``, so a broker-side ``usrOrdId`` is enough to appear in
+    that column. Classification comes from the registry alone — this module's whole thesis —
+    and an unverified column is kept as an observation only."""
+    registry = OrderTagRegistry()
+    events: list[OrderEvent] = []
+    seen: list = []
+    handler = OrderFeedHandler(
+        on_event=events.append, registry=registry, on_unattributed=seen.append,
+        held_ttl_seconds=0.0,
+    )
+
+    with capture_logs() as logs:
+        handler.handle_message(
+            order_update("HAND-9", status="complete", quantity=75, usrOrdId="broker-side-id-42")
+        )
+
+    assert events == []  # NOT attributed
+    assert len(seen) == 1  # it went down the unattributable path
+    kinds = {e["event"] for e in logs}
+    assert "order_feed_fill_unattributable" in kinds
+    observed = [e for e in logs if e["event"] == "order_feed_wire_tag_observed"]
+    assert len(observed) == 1 and observed[0]["wire_tag"] == "broker-side-id-42"
+
+
+def test_a_mapping_from_an_earlier_day_does_not_shadow_todays_row(engine):
+    """A reissued ``nOrdNo`` must resolve to TODAY's tag. The in-memory map answered first and
+    cached forever, so yesterday's tag won and today's fill booked nothing."""
+    from datetime import date
+
+    repo = Repository(engine)
+    day = {"now": date(2026, 11, 18)}
+    registry = OrderTagRegistry(
+        resolver=repo.client_tag_for_broker_order_id, today=lambda: day["now"]
+    )
+    registry.remember("REUSED", "day1-tag")
+    assert registry.tag_for("REUSED") == "day1-tag"
+
+    # a new day, and the broker reissued the id to one of today's orders
+    day["now"] = date(2026, 11, 19)
+    req = make_order_request(client_tag="day2-tag", price="100")
+    repo.record_new_order(req)
+    repo.apply_order_event(
+        OrderEvent(client_tag="day2-tag", broker_order_id="REUSED",
+                   state=OrderState.ACKNOWLEDGED, timestamp=datetime.now(UTC), message="")
+    )
+
+    with capture_logs() as logs:
+        assert registry.tag_for("REUSED") == "day2-tag"
+
+    assert "order_tag_stale_entry" in {e["event"] for e in logs}
+
+
+def test_stale_mappings_are_pruned_so_the_map_cannot_grow_forever(engine):
+    from datetime import date
+
+    day = {"now": date(2026, 11, 18)}
+    registry = OrderTagRegistry(today=lambda: day["now"])
+    for i in range(5):
+        registry.remember(f"OLD{i}", f"tag{i}")
+    assert len(registry.known_ids()) == 5
+
+    day["now"] = date(2026, 11, 19)
+    registry.prune_stale()
+
+    assert registry.known_ids() == set()
+
+
+def test_a_handler_with_no_registry_says_so_loudly(engine):
+    """A coordinator wired without the shared registry would make EVERY fill unattributable."""
+    with capture_logs() as logs:
+        OrderFeedHandler(on_event=lambda _e: None)
+
+    missing = [e for e in logs if e["event"] == "order_feed_registry_missing"]
+    assert len(missing) == 1 and missing[0]["log_level"] == "error"
+
+
+def test_the_oldest_held_frame_is_evicted_first(engine):
+    """Overflow must not evict the frame just added for the order id being submitted."""
+    registry = OrderTagRegistry()
+    handler = OrderFeedHandler(on_event=lambda _e: None, registry=registry, held_max=2)
+
+    handler.handle_message(order_update("OLD", status="complete", quantity=75))
+    handler.handle_message(order_update("OLD", status="complete", quantity=75))
+    with capture_logs() as logs:
+        handler.handle_message(order_update("NEW", status="complete", quantity=75))
+
+    evicted = [e for e in logs if e.get("reason") == "held buffer full"]
+    assert len(evicted) == 1 and evicted[0]["broker_order_id"] == "OLD"
+    assert handler.held_order_ids() == {"OLD", "NEW"}

@@ -36,7 +36,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -212,10 +212,21 @@ class OrderTagRegistry:
     re-enters ``tag_for``).
     """
 
-    def __init__(self, resolver: TagResolver | None = None) -> None:
+    def __init__(
+        self,
+        resolver: TagResolver | None = None,
+        *,
+        today: Callable[[], date] | None = None,
+    ) -> None:
         self._resolver = resolver
+        # Entries are keyed by order id but STAMPED with the trading day they were learned on.
+        # The broker's order ids are not guaranteed unique across days, and this process is meant
+        # to run for weeks: a cached entry from an earlier day answering first would attribute
+        # today's fill to a tag that is no longer live (verified: the fill then books nothing).
+        # The day stamp is also what bounds the map -- ``prune_stale`` drops the rest.
+        self._today = today or (lambda: date.today())
         self._lock = threading.Lock()
-        self._tags: dict[str, str] = {}
+        self._tags: dict[str, tuple[date, str]] = {}
         self._learn_callbacks: list[LearnCallback] = []
 
     def on_learn(self, callback: LearnCallback) -> None:
@@ -237,10 +248,17 @@ class OrderTagRegistry:
                        "be attributed and will be reported as unattributable",
             )
             return
+        today = self._today()
         with self._lock:
-            existing = self._tags.get(order_id)
-            self._tags[order_id] = tag
+            previous = self._tags.get(order_id)
+            existing = previous[1] if previous is not None and previous[0] == today else None
+            self._tags[order_id] = (today, tag)
+            stale = [oid for oid, (day, _t) in self._tags.items() if day != today]
+            for oid in stale:  # a new day's first submit clears the previous days' entries
+                del self._tags[oid]
             callbacks = list(self._learn_callbacks)
+        if stale:
+            log.info("order_tag_map_pruned", dropped=len(stale), trading_day=today.isoformat())
         if existing is not None and existing != tag:
             log.error(
                 "order_tag_remapped",
@@ -261,10 +279,23 @@ class OrderTagRegistry:
         order_id = str(broker_order_id or "")
         if not order_id:
             return None
+        today = self._today()
         with self._lock:
-            tag = self._tags.get(order_id)
-        if tag is not None:
-            return tag
+            entry = self._tags.get(order_id)
+        if entry is not None:
+            day, tag = entry
+            if day == today:
+                return tag
+            # An entry learned on an earlier day cannot speak for today's fills. Fall through to
+            # the persisted row, which answers with the NEWEST order carrying this id.
+            log.warning(
+                "order_tag_stale_entry",
+                broker_order_id=order_id,
+                learned_on=day.isoformat(),
+                trading_day=today.isoformat(),
+                detail="a cached mapping from an earlier day is ignored; the persisted order "
+                       "row decides",
+            )
         if self._resolver is None:
             return None
         try:
@@ -281,8 +312,19 @@ class OrderTagRegistry:
         if not found:
             return None
         with self._lock:
-            self._tags.setdefault(order_id, str(found))
+            self._tags[order_id] = (today, str(found))
         return str(found)
+
+    def prune_stale(self) -> int:
+        """Drop entries learned before today. Called from the daily reset; returns how many."""
+        today = self._today()
+        with self._lock:
+            stale = [oid for oid, (day, _t) in self._tags.items() if day != today]
+            for oid in stale:
+                del self._tags[oid]
+        if stale:
+            log.info("order_tag_map_pruned", dropped=len(stale), trading_day=today.isoformat())
+        return len(stale)
 
     def known_ids(self) -> set[str]:
         with self._lock:
@@ -305,12 +347,26 @@ class OrderFeedHandler:
         *,
         registry: OrderTagRegistry | None = None,
         on_unattributed: Callable[[UnattributedOrder], None] | None = None,
+        relevance: Callable[[UnattributedOrder], bool] | None = None,
         held_ttl_seconds: float = _HELD_TTL_SECONDS,
         held_max: int = _HELD_MAX,
     ) -> None:
         self._on_event = on_event
+        if registry is None:
+            # A handler wired without the shared registry can attribute NOTHING: every fill would
+            # go down the unattributable path and no amount of log reading would say why.
+            log.error(
+                "order_feed_registry_missing",
+                detail="no order-tag registry was supplied, so EVERY fill will be "
+                       "unattributable; the coordinator must share the order manager's registry",
+            )
         self._registry = registry or OrderTagRegistry()
         self._on_unattributed = on_unattributed
+        # "Could this fill plausibly be ours?" -- a pending leg, an open unconfirmed submit, or an
+        # instrument we hold. Without it every hand-placed fill on these instruments (~100 a day)
+        # would be an ERROR on the one channel that means "a live position has no stop". Absent,
+        # everything is treated as relevant: a standalone handler must not go quiet.
+        self._relevance = relevance
         self._held_ttl = held_ttl_seconds
         self._held_max = held_max
         self._held_lock = threading.Lock()
@@ -369,10 +425,17 @@ class OrderFeedHandler:
         wire_tag = _pick(raw, _TAG_KEYS)
         tag = self._registry.tag_for(order_id) if order_id else None
         if tag is None and wire_tag:
-            # The broker does not send a tag today (``OrderData`` has none), but the model allows
-            # extras. If one ever appears it is usable -- after the registry, never instead of
-            # it: ours is the key ``_pending`` is actually keyed by.
-            tag = str(wire_tag)
+            # ``OrderData`` is ``extra="allow"``, so a broker-side ``usrOrdId`` is enough to put
+            # a value in this column. It is NOT allowed to decide classification: this module's
+            # whole thesis is that the registry is the only trustworthy key, and this is the same
+            # column family that already produced one unbooked live fill on this branch. Recorded
+            # as an observation; the frame stays unattributable.
+            log.info(
+                "order_feed_wire_tag_observed",
+                broker_order_id=order_id,
+                wire_tag=str(wire_tag),
+                detail="an unmapped frame carries a tag-like column; it is NOT used to attribute",
+            )
         elif tag is not None and wire_tag and str(wire_tag) != tag:
             log.warning(
                 "order_feed_tag_mismatch",
@@ -437,15 +500,20 @@ class OrderFeedHandler:
     def _report_unattributed(
         self, raw: dict, order_id: str, stamp: datetime, *, replayed: bool
     ) -> None:
-        """Announce a frame the map cannot attribute. Never emits a tagless event."""
+        """Deal with a frame the map cannot attribute. Never emits a tagless event.
+
+        A fill that is still CLAIMABLE -- it has an order id, so the submit that is about to map
+        it will replay it -- is held QUIETLY. Reporting it on arrival was wrong twice over: it
+        made every fill that merely beat its own ``place_order`` response an incident, and
+        through ``on_unattributed`` it let an unrelated leg's entry block be released as
+        "absent" on the strength of a frame this handler knew it was still holding.
+        Escalation happens exactly once, when the hold expires unclaimed (or at once for a frame
+        that can never be claimed), and only for a fill that could plausibly be ours.
+        """
         filled = _to_int(raw.get("fldQty") or raw.get("filled_quantity"))
-        quantity = _to_int(raw.get("qty") or raw.get("quantity"))
         status = str(raw.get("ordSt") or raw.get("status") or raw.get("orderStatus") or "").lower()
         state = _STATUS_MAP.get(status, OrderState.ACKNOWLEDGED)
         is_fill = filled > 0 or state is OrderState.FILLED
-        symbol = str(raw.get("trdSym") or raw.get("sym") or raw.get("trading_symbol") or "")
-        token = str(raw.get("tok") or raw.get("instrument_token") or "")
-        side = _to_side(raw.get("trnsTp") or raw.get("side"))
 
         if not is_fill:
             # Not an incident: the account places orders by hand from the mobile app all day and
@@ -453,7 +521,7 @@ class OrderFeedHandler:
             log.info(
                 "order_feed_untracked_order",
                 broker_order_id=order_id,
-                trading_symbol=symbol,
+                trading_symbol=str(raw.get("trdSym") or raw.get("sym") or ""),
                 status=status,
                 state=state.value,
                 detail="an order this process did not submit changed state",
@@ -461,65 +529,135 @@ class OrderFeedHandler:
             return
 
         if not replayed and order_id:
-            # The feed can beat the place_order response. Hold it so the submit that is about to
-            # map this id replays it instead of losing the fill.
             self._hold(order_id, raw)
+            log.info(
+                "order_feed_fill_held_for_attribution",
+                broker_order_id=order_id,
+                trading_symbol=str(raw.get("trdSym") or raw.get("sym") or ""),
+                filled=filled,
+                detail="a fill arrived before its order id was mapped; held for replay and NOT "
+                       "reported yet — a submit in flight may still claim it",
+            )
+            return
+
+        reason = (
+            "a replayed frame could still not be attributed"
+            if replayed
+            else "the frame carries no broker order id, so nothing can ever claim it"
+        )
+        self._escalate_unattributed(raw, stamp=stamp, reason=reason)
+
+    def _escalate_unattributed(
+        self, raw: dict, *, stamp: datetime | None = None, reason: str
+    ) -> None:
+        """Report a fill nothing can claim any more, once, and offer it to the hook.
+
+        Gated on relevance: with ~100 hand-placed orders a day on these instruments, an ERROR per
+        unattributable fill would bury the one line that means "a live position has no stop" --
+        the same disease as the old per-startup ``order_feed_unavailable``, at 200x the volume.
+        A fill with nothing of ours to belong to is recorded at info instead, and the hook is not
+        called: nothing of ours can be settled by it.
+        """
+        report = UnattributedOrder(
+            broker_order_id=order_frame_order_id(raw),
+            trading_symbol=str(raw.get("trdSym") or raw.get("sym") or raw.get("trading_symbol") or ""),
+            instrument_token=str(raw.get("tok") or raw.get("instrument_token") or ""),
+            side=_to_side(raw.get("trnsTp") or raw.get("side")),
+            quantity=_to_int(raw.get("qty") or raw.get("quantity")),
+            filled_quantity=_to_int(raw.get("fldQty") or raw.get("filled_quantity")),
+            average_price=_to_decimal(raw.get("avgPrc") or raw.get("average_price")),
+            state=_STATUS_MAP.get(
+                str(raw.get("ordSt") or raw.get("status") or "").lower(), OrderState.FILLED
+            ),
+            at=stamp or self._frame_time(raw),
+        )
+        fields = {
+            "broker_order_id": report.broker_order_id,
+            "trading_symbol": report.trading_symbol,
+            "instrument_token": report.instrument_token,
+            "txn_type": report.side.value if report.side is not None else "",
+            "quantity": report.quantity,
+            "filled": report.filled_quantity,
+            "average_price": str(report.average_price),
+            "state": report.state.value,
+            "at": report.at.isoformat(),
+            "reason": reason,
+        }
+
+        if not self._could_be_ours(report):
+            log.info(
+                "order_feed_untracked_fill",
+                **fields,
+                detail="a fill for an order this process did not submit, on an instrument we "
+                       "neither hold nor have working: not ours to book",
+            )
+            return
 
         log.error(
             "order_feed_fill_unattributable",
-            broker_order_id=order_id,
-            trading_symbol=symbol,
-            instrument_token=token,
-            txn_type=side.value if side is not None else "",
-            quantity=quantity,
-            filled=filled,
-            average_price=str(_to_decimal(raw.get("avgPrc") or raw.get("average_price"))),
-            state=state.value,
-            at=stamp.isoformat(),
-            held=bool(order_id) and not replayed,
-            replayed=replayed,
-            detail="a FILL arrived that no client tag could be resolved for; it was NOT booked. "
-                   "If it is ours the position is unmanaged — reconcile by hand",
+            **fields,
+            claimable=False,
+            detail="a FILL that could be ours arrived and no client tag could be resolved for "
+                   "it; it was NOT booked. If it is ours the position is unmanaged — reconcile "
+                   "by hand",
         )
         if self._on_unattributed is None:
             return
-        report = UnattributedOrder(
-            broker_order_id=order_id,
-            trading_symbol=symbol,
-            instrument_token=token,
-            side=side,
-            quantity=quantity,
-            filled_quantity=filled,
-            average_price=_to_decimal(raw.get("avgPrc") or raw.get("average_price")),
-            state=state,
-            at=stamp,
-        )
         try:
             self._on_unattributed(report)
         except Exception:  # noqa: BLE001 - the hook is best-effort; the error above stands
-            log.exception("order_feed_unattributed_hook_failed", broker_order_id=order_id)
+            log.exception(
+                "order_feed_unattributed_hook_failed", broker_order_id=report.broker_order_id
+            )
+
+    def _could_be_ours(self, report: UnattributedOrder) -> bool:
+        """Ask the consumer whether this fill could belong to us. Fails LOUD, never quiet."""
+        if self._relevance is None:
+            return True
+        try:
+            return bool(self._relevance(report))
+        except Exception:  # noqa: BLE001 - a broken predicate must not silence an incident
+            log.exception(
+                "order_feed_relevance_check_failed",
+                broker_order_id=report.broker_order_id,
+                detail="treating the fill as ours, because a fill we cannot classify is the "
+                       "case this channel exists for",
+            )
+            return True
 
     # -- Held frames -----------------------------------------------------------------
 
     def _hold(self, order_id: str, raw: dict) -> None:
-        """Keep a frame for replay once the map learns ``order_id``. Bounded; oldest evicted."""
+        """Keep a frame for replay once the map learns ``order_id``. Bounded; oldest evicted.
+
+        Eviction is by the age of the individual FRAME, not by the bucket whose first frame is
+        oldest: picking a bucket would let a burst on one order id throw away the frame just
+        added for that same id -- the one a submit is about to claim.
+        """
         dropped: list[dict] = []
         with self._held_lock:
-            frames = self._held.setdefault(order_id, [])
-            frames.append((time.monotonic(), dict(raw)))
-            overflow = sum(len(v) for v in self._held.values()) - self._held_max
-            while overflow > 0 and self._held:
-                oldest_id = min(
-                    self._held, key=lambda k: self._held[k][0][0] if self._held[k] else 0.0
-                )
-                bucket = self._held.pop(oldest_id, [])
-                dropped.extend(frame for _at, frame in bucket)
-                overflow -= len(bucket)
+            self._held.setdefault(order_id, []).append((time.monotonic(), dict(raw)))
+            held = sorted(
+                ((at, oid, i) for oid, frames in self._held.items()
+                 for i, (at, _frame) in enumerate(frames)),
+            )
+            overflow = len(held) - self._held_max
+            for _at, oid, _i in held[:max(overflow, 0)]:
+                bucket = self._held.get(oid)
+                if not bucket:
+                    continue
+                dropped.append(bucket.pop(0)[1])  # the oldest frame in that bucket
+                if not bucket:
+                    self._held.pop(oid, None)
         for frame in dropped:
-            self._report_abandoned(frame, reason="held buffer full")
+            self._escalate_unattributed(frame, reason="held buffer full")
 
     def prune_held(self) -> None:
-        """Drop held frames older than the TTL, reporting every fill among them."""
+        """Drop held frames older than the TTL, escalating every fill among them. Idempotent.
+
+        Called on every inbound frame AND from the coordinator's loop hook, so an expired fill is
+        still reported on a feed that has gone completely silent.
+        """
         cutoff = time.monotonic() - self._held_ttl
         expired: list[dict] = []
         with self._held_lock:
@@ -531,18 +669,14 @@ class OrderFeedHandler:
                 else:
                     self._held.pop(order_id, None)
         for frame in expired:
-            self._report_abandoned(frame, reason="not claimed within the hold window")
+            self._escalate_unattributed(
+                frame, reason="not claimed within the hold window"
+            )
 
-    def _report_abandoned(self, raw: dict, *, reason: str) -> None:
-        log.error(
-            "order_feed_fill_abandoned",
-            broker_order_id=order_frame_order_id(raw),
-            trading_symbol=str(raw.get("trdSym") or raw.get("sym") or ""),
-            filled=_to_int(raw.get("fldQty")),
-            reason=reason,
-            detail="a fill no client tag was ever resolved for is being discarded; if it is "
-                   "ours the position is unmanaged — reconcile by hand",
-        )
+    def held_order_ids(self) -> set[str]:
+        """Order ids with frames still awaiting attribution (introspection / tests)."""
+        with self._held_lock:
+            return set(self._held)
 
     def _on_tag_learned(self, order_id: str, _client_tag: str) -> None:
         """Replay frames that arrived before the map knew this order id."""

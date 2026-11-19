@@ -70,6 +70,14 @@ from algo_trading.strategy.vwap_breakout import VwapBreakoutStrategy
 
 log = get_logger("core.orchestrator")
 
+# Minimum gap between feed-driven unknown-submit settlements. This is an INCIDENT throttle: it
+# spaces reads of the hard-rate-limited order_report when unattributable fills arrive in a burst,
+# and the 5s poller settles anything it defers. Deliberately not a feed-recovery setting.
+_UNATTRIBUTED_SETTLE_THROTTLE_SECONDS = 60.0
+# How many unattributable fills are kept as evidence per instrument. One is enough to hold a
+# block; the cap only stops a misbehaving feed from growing this without bound.
+_MAX_UNATTRIBUTED_PER_SYMBOL = 16
+
 
 class LiveModeNotArmedError(RuntimeError):
     """Raised when live mode is requested without the explicit confirmation."""
@@ -229,6 +237,11 @@ class Orchestrator:
         # Monotonic time of the last feed-driven unknown-submit settlement, so a burst of
         # unattributable fills cannot turn into a burst of order_report reads.
         self._last_unattributed_settle: float | None = None
+        # Fills the order feed could not attribute, by upper-cased trading symbol. These are
+        # EVIDENCE, not bookkeeping: while one matches an unconfirmed leg, that leg's entry block
+        # can never be released as "absent" or "nothing executed" — a fill in hand is evidence
+        # against absence exactly as an unreadable in-window row is (see commit 0da71b1).
+        self._unattributed_fills: dict[str, list[UnattributedOrder]] = {}
 
         self._candles: dict[str, CandleBuilder] = {
             _underlying_symbol(u): CandleBuilder(_underlying_symbol(u), self._settings.candle_timeframe_minutes)
@@ -333,6 +346,12 @@ class Orchestrator:
         self._prev_close_published.clear()
         self._fut_mismatch_logged.clear()
         self._fut_no_basis_logged.clear()
+        # Broker order ids are not guaranteed unique across days and this process runs for weeks:
+        # an entry cached yesterday would attribute today's fill to a tag that is no longer live.
+        self._order_tags.prune_stale()
+        # Yesterday's unattributable fills must not hold today's blocks: a new session's
+        # unconfirmed submits are new orders, and the old evidence has been reported already.
+        self._unattributed_fills.clear()
         state = self._risk.start_session()
         if self._oi_mode:
             for strat in self._oi_strategies.values():
@@ -369,6 +388,7 @@ class Orchestrator:
             on_order_event=self.publish_order_event,
             order_tags=self._order_tags,
             on_unattributed_order=self._on_unattributed_order_fill,
+            unattributed_relevance=self._fill_could_be_ours,
         )
         # Map each configured index token to its underlying so index ticks build candles.
         subscribed = []
@@ -738,9 +758,12 @@ class Orchestrator:
         symbol = record.trading_symbol
         tagged, tag_column = rows_by_tag.get(record.client_tag, (None, ""))
         scan = self._window_scan(record, rows)
+        # A fill the order feed could not attribute, for this very leg, is a THIRD piece of
+        # evidence -- and it can only ever hold, never release.
+        held = self._unattributed_fills_for(record)
 
         if tagged is not None:
-            return self._settle_tag_matched(record, tagged, tag_column, scan)
+            return self._settle_tag_matched(record, tagged, tag_column, scan, held)
 
         if scan.unreadable:
             # A row qualifies on instrument + side + quantity + window but its event cannot be
@@ -801,6 +824,14 @@ class Orchestrator:
                              "absence cannot be proven, so entries stay blocked")
             return None
 
+        if held:
+            # The report shows nothing for this leg, but the FEED delivered a fill for it that no
+            # client tag could be resolved for. "It never arrived" and "it filled and we cannot
+            # see it" are opposite conclusions; the fill is the harder evidence, so this holds
+            # rather than releasing a block that stops a duplicate real-money entry.
+            self._hold_for_unattributed_fill(record, held, conclusion="absent")
+            return None
+
         log.warning("unknown_submit_absent_at_broker", trading_symbol=symbol,
                     client_tag=record.client_tag, report_rows=len(rows),
                     tag_columns=sorted({col for _row, col in rows_by_tag.values()}),
@@ -811,7 +842,12 @@ class Orchestrator:
         return "absent"
 
     def _settle_tag_matched(
-        self, record: UnknownSubmit, row: dict, tag_column: str, scan: _WindowScan
+        self,
+        record: UnknownSubmit,
+        row: dict,
+        tag_column: str,
+        scan: _WindowScan,
+        held: list[UnattributedOrder] | None = None,
     ) -> str | None:
         """Settle a record against the row that echoed OUR tag. Definitive, when it can be read."""
         symbol = record.trading_symbol
@@ -866,6 +902,12 @@ class Orchestrator:
                 return None
             return "executed"
         if event.state in (OrderState.REJECTED, OrderState.CANCELLED):
+            if held:
+                # The tag is definitive about the order it names, but it cannot speak for a fill
+                # we are holding for the same leg: "nothing executed" releases the block, and a
+                # fill in hand contradicts it.
+                self._hold_for_unattributed_fill(record, held, conclusion="not_executed")
+                return None
             return "not_executed"
         log.error("unknown_submit_live_at_broker", trading_symbol=symbol,
                   client_tag=record.client_tag, matched_by="tag",
@@ -1504,6 +1546,65 @@ class Orchestrator:
             submitted_at=submitted_at,
         )
 
+    def _fill_could_be_ours(self, report: UnattributedOrder) -> bool:
+        """Could this unattributable fill plausibly belong to us? (the feed's relevance gate)
+
+        True when we have a leg working on that instrument, an unconfirmed submit for it, or an
+        open position in it. This account is also traded by hand — ~100 orders a day on these
+        very instruments — and those fills arrive on the same socket; treating each as an
+        incident would bury the one line that means "a live position has no stop".
+        """
+        symbol = report.trading_symbol.strip()
+        token = report.instrument_token.strip()
+        if symbol and symbol.upper() in {s.upper() for s in self._risk.unknown_submits}:
+            return True
+        if symbol and self._positions.position_for(symbol) is not None:
+            return True
+        return self._orders.has_pending_for(trading_symbol=symbol, instrument_token=token)
+
+    def _record_unattributed_fill(self, report: UnattributedOrder) -> None:
+        """Keep the fill as evidence against a later "absent" conclusion for the same leg."""
+        key = report.trading_symbol.strip().upper()
+        if not key:
+            return
+        bucket = self._unattributed_fills.setdefault(key, [])
+        if len(bucket) < _MAX_UNATTRIBUTED_PER_SYMBOL:
+            bucket.append(report)
+
+    def _unattributed_fills_for(self, record: UnknownSubmit) -> list[UnattributedOrder]:
+        """Unattributable fills that match this unconfirmed leg (instrument + side + quantity).
+
+        The same identity test the submit window uses, and deliberately NOT a second matcher:
+        this never books or releases anything, it only refuses to call a leg absent while a fill
+        for it is in hand.
+        """
+        matches: list[UnattributedOrder] = []
+        for report in self._unattributed_fills.get(record.trading_symbol.upper(), []):
+            if report.side is not None and report.side.value != record.side:
+                continue
+            if report.quantity and report.quantity != record.quantity:
+                continue
+            token = report.instrument_token
+            if token and record.instrument_token and token != record.instrument_token:
+                continue
+            matches.append(report)
+        return matches
+
+    def _hold_for_unattributed_fill(
+        self, record: UnknownSubmit, held: list[UnattributedOrder], *, conclusion: str
+    ) -> None:
+        log.error(
+            "unknown_submit_fill_unattributed_in_flight",
+            trading_symbol=record.trading_symbol,
+            client_tag=record.client_tag,
+            refused_conclusion=conclusion,
+            broker_order_ids=[r.broker_order_id for r in held],
+            filled=[r.filled_quantity for r in held],
+            detail="a fill for this leg could not be attributed to any order of ours, so it is "
+                   "evidence AGAINST this conclusion, not beside it. The block stays armed and "
+                   "no local row is closed. Reconcile by hand",
+        )
+
     def _on_unattributed_order_fill(self, report: UnattributedOrder) -> None:
         """A FILL arrived on the order feed that no client tag could be resolved for.
 
@@ -1522,6 +1623,7 @@ class Orchestrator:
         ``order_report`` is hard rate-limited, so the settle is spaced by
         ``feed_recover_cooldown_seconds``; the poller still settles it either way.
         """
+        self._record_unattributed_fill(report)
         pending = self._risk.unknown_submits
         if not pending:
             log.warning(
@@ -1535,7 +1637,9 @@ class Orchestrator:
             return
         now = time.monotonic()
         last = self._last_unattributed_settle
-        cooldown = self._settings.feed_recover_cooldown_seconds
+        # An incident throttle, NOT the quote feed's recovery cadence: retuning one must never
+        # silently retune the other.
+        cooldown = _UNATTRIBUTED_SETTLE_THROTTLE_SECONDS
         if last is not None and (now - last) < cooldown:
             log.warning(
                 "unattributed_fill_settle_deferred",

@@ -98,6 +98,7 @@ class LiveFeedCoordinator:
         feed_window: Callable[[], bool] | None = None,
         order_tags: OrderTagRegistry | None = None,
         on_unattributed_order: Callable[[UnattributedOrder], None] | None = None,
+        unattributed_relevance: Callable[[UnattributedOrder], bool] | None = None,
     ) -> None:
         self._settings = settings
         self._neo = neo_client
@@ -109,6 +110,7 @@ class LiveFeedCoordinator:
             on_event=on_order_event,
             registry=order_tags,
             on_unattributed=on_unattributed_order,
+            relevance=unattributed_relevance,
         )
         self._bridge = SFeedThread(
             ws_factory=self._create_websocket,
@@ -123,7 +125,9 @@ class LiveFeedCoordinator:
         # Monotonic time of the last order-feed start attempt, so a broker that refuses the
         # socket is retried on the quote feed's recovery cadence instead of once per loop tick.
         self._order_feed_started_at: float | None = None
-        self._order_feed_retry_seconds = float(settings.feed_recover_cooldown_seconds)
+        self._order_feed_retry_seconds = float(
+            getattr(settings, "order_feed_retry_seconds", settings.feed_recover_cooldown_seconds)
+        )
         # Injected so tests can drive the gate without freezing the clock (freezing it stops the
         # bridge's event loop, which measures its timers against time.monotonic).
         self._feed_window_open: Callable[[], bool] = feed_window or self._in_feed_window_now
@@ -382,6 +386,10 @@ class LiveFeedCoordinator:
         an iterator that stopped — nothing else would bring it back. Rate-limited to
         ``feed_recover_cooldown_seconds`` and gated on the feed window, like ``reconnect()``.
         """
+        # Sweep first, whatever the bridge is doing: a held fill that expired unclaimed would
+        # otherwise go unreported until the next frame arrives, and a feed that went silent is
+        # exactly when that happens.
+        self._order_feed.prune_held()
         if self._order_bridge.is_running():
             return True
         if not self._feed_window_open():
