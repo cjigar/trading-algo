@@ -110,6 +110,15 @@ _INDEX_NEOSYMBOL = {
 _BACKFILL_LOOKBACK_DAYS = 5
 
 
+def _naive_utc(dt: datetime) -> datetime:
+    """A datetime as naive UTC -- the convention every stored/compared datetime here follows.
+
+    ``UnattributedOrder.at`` is tz-aware (the feed's own instant, converted at the boundary) while
+    ``UnknownSubmit.submitted_at`` is naive UTC, and comparing the two raw raises TypeError.
+    """
+    return dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo is not None else dt
+
+
 def _underlying_symbol(underlying: Underlying) -> str:
     """Symbol used for the underlying's candle stream (index feed)."""
     return f"{underlying.value}-IDX"
@@ -242,6 +251,14 @@ class Orchestrator:
         # can never be released as "absent" or "nothing executed" — a fill in hand is evidence
         # against absence exactly as an unreadable in-window row is (see commit 0da71b1).
         self._unattributed_fills: dict[str, list[UnattributedOrder]] = {}
+        # Instruments this ACCOUNT traded today through this algo (symbol + token), read once per
+        # session from the day's order rows. See _fill_could_be_ours.
+        self._traded_today_symbols: set[str] = set()
+        self._traded_today_tokens: set[str] = set()
+        # client_tags whose block is already held by an unattributable fill. The hold cannot
+        # resolve by itself, so announcing it per poller pass (~720 lines an hour) would re-fill
+        # the very channel the relevance gate exists to keep clean.
+        self._fill_in_flight_logged: set[str] = set()
 
         self._candles: dict[str, CandleBuilder] = {
             _underlying_symbol(u): CandleBuilder(_underlying_symbol(u), self._settings.candle_timeframe_minutes)
@@ -349,6 +366,8 @@ class Orchestrator:
         # Broker order ids are not guaranteed unique across days and this process runs for weeks:
         # an entry cached yesterday would attribute today's fill to a tag that is no longer live.
         self._order_tags.prune_stale()
+        self._load_traded_instruments()
+        self._fill_in_flight_logged.clear()
         # Yesterday's unattributable fills must not hold today's blocks: a new session's
         # unconfirmed submits are new orders, and the old evidence has been reported already.
         self._unattributed_fills.clear()
@@ -732,6 +751,7 @@ class Orchestrator:
             if outcome is None:
                 continue
             self._risk.resolve_unknown_submit(symbol, outcome=outcome)
+            self._fill_in_flight_logged.discard(record.client_tag)
             released[symbol] = outcome
         return released
 
@@ -1546,6 +1566,29 @@ class Orchestrator:
             submitted_at=submitted_at,
         )
 
+    def _load_traded_instruments(self) -> None:
+        """Seed the day's traded instruments from the order rows. Fail-safe.
+
+        One indexed read on the trading thread per session. ``run_algo.main`` calls
+        ``start_session()`` on any boot inside the trading window, before ``attach_live_feeds()``,
+        so a mid-session restart repopulates this before the feed can deliver anything.
+        """
+        try:
+            rows = self._repo.orders_for_day()
+        except Exception:  # noqa: BLE001 - a read failure must not stop the session starting
+            log.exception(
+                "traded_instruments_load_failed",
+                detail="an unattributable fill for a leg we traded earlier today may be reported "
+                       "as untracked rather than as an incident until the next session start",
+            )
+            return
+        for row in rows:
+            if row.trading_symbol:
+                self._traded_today_symbols.add(row.trading_symbol.upper())
+            if row.instrument_token:
+                self._traded_today_tokens.add(str(row.instrument_token))
+        log.info("traded_instruments_loaded", instruments=len(self._traded_today_symbols))
+
     def _fill_could_be_ours(self, report: UnattributedOrder) -> bool:
         """Could this unattributable fill plausibly belong to us? (the feed's relevance gate)
 
@@ -1560,7 +1603,20 @@ class Orchestrator:
             return True
         if symbol and self._positions.position_for(symbol) is not None:
             return True
-        return self._orders.has_pending_for(trading_symbol=symbol, instrument_token=token)
+        if self._orders.has_pending_for(trading_symbol=symbol, instrument_token=token):
+            return True
+        # After a restart none of the above exists: no pending leg, no position, no register
+        # entry. The only fill that can be both OURS and unattributable belongs to an order whose
+        # id we never learned (an ambiguous submit) -- everything we did get an id for still
+        # resolves through the persisted map -- and in that shape the entry block is gone and
+        # exits were never armed, so this ERROR is the entire remaining signal. The day's own
+        # order rows say whether the instrument is one of ours; they are read ONCE per session on
+        # the trading thread, never per frame on the feed thread, and cover only the handful of
+        # instruments we actually traded today.
+        return bool(
+            (symbol and symbol.upper() in self._traded_today_symbols)
+            or (token and token in self._traded_today_tokens)
+        )
 
     def _record_unattributed_fill(self, report: UnattributedOrder) -> None:
         """Keep the fill as evidence against a later "absent" conclusion for the same leg."""
@@ -1578,8 +1634,18 @@ class Orchestrator:
         this never books or releases anything, it only refuses to call a leg absent while a fill
         for it is in hand.
         """
+        # Broker stamps are coarser than submitted_at's microseconds, so the window opens at the
+        # start of that second -- the same convention _window_scan uses, and for the same reason.
+        opened_at = record.submitted_at.replace(microsecond=0)
         matches: list[UnattributedOrder] = []
         for report in self._unattributed_fills.get(record.trading_symbol.upper(), []):
+            # A fill that PREDATES the submit cannot be evidence about it -- exactly as a broker
+            # row stamped before it cannot be ours. Without this a hand-placed fill from hours
+            # earlier strands the record for the session, and since check_entry reserves a
+            # position slot per unconfirmed submit (max_positions is 1), one stranded record
+            # stops every entry on every instrument, not just this leg.
+            if _naive_utc(report.at) < opened_at:
+                continue
             if report.side is not None and report.side.value != record.side:
                 continue
             if report.quantity and report.quantity != record.quantity:
@@ -1593,6 +1659,10 @@ class Orchestrator:
     def _hold_for_unattributed_fill(
         self, record: UnknownSubmit, held: list[UnattributedOrder], *, conclusion: str
     ) -> None:
+        """Announce the refused conclusion ONCE per record. Latched, not repeated per pass."""
+        if record.client_tag in self._fill_in_flight_logged:
+            return
+        self._fill_in_flight_logged.add(record.client_tag)
         log.error(
             "unknown_submit_fill_unattributed_in_flight",
             trading_symbol=record.trading_symbol,
@@ -1602,7 +1672,8 @@ class Orchestrator:
             filled=[r.filled_quantity for r in held],
             detail="a fill for this leg could not be attributed to any order of ours, so it is "
                    "evidence AGAINST this conclusion, not beside it. The block stays armed and "
-                   "no local row is closed. Reconcile by hand",
+                   "no local row is closed, and this is reported ONCE: it cannot resolve on its "
+                   "own. Reconcile by hand",
         )
 
     def _on_unattributed_order_fill(self, report: UnattributedOrder) -> None:
@@ -1673,6 +1744,11 @@ class Orchestrator:
     def _on_fill(self, trade: Trade) -> None:
         self._positions.on_fill(trade)
         symbol = trade.instrument.trading_symbol
+        # Keep the relevance cache current: once this position closes, neither the tracker nor
+        # _pending knows we ever traded this instrument, and a later unattributable fill on it is
+        # still an incident.
+        self._traded_today_symbols.add(symbol.upper())
+        self._traded_today_tokens.add(str(trade.instrument.instrument_token))
 
         if self._oi_mode:
             pos = self._positions.position_for(symbol)

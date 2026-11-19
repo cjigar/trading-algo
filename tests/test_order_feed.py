@@ -800,3 +800,134 @@ def test_the_oldest_held_frame_is_evicted_first(engine):
     evicted = [e for e in logs if e.get("reason") == "held buffer full"]
     assert len(evicted) == 1 and evicted[0]["broker_order_id"] == "OLD"
     assert handler.held_order_ids() == {"OLD", "NEW"}
+
+
+# -- Fix round 2: evidence needs a time relation, restart loudness, latch ---------------
+
+
+def _arm_ambiguity_at(orch, when, *, symbol: str = "NIFTY25JAN23000CE", tag: str = "amb-t"):
+    return orch.risk.register_unknown_submit(
+        trading_symbol=symbol, instrument_token="11536", client_tag=tag, side="B", quantity=75,
+        error="Read timed out. (read timeout=10)", submitted_at=when,
+    )
+
+
+def test_a_fill_that_predates_the_submit_is_not_evidence_about_it(engine):
+    """Evidence must have a time relation to the submit it blocks — Task 9's window rule already
+    requires a row at-or-after the submit began. Without it a hand-placed fill from hours earlier
+    strands the record forever, and because ``check_entry`` reserves a position slot per
+    unconfirmed submit (``max_positions = 1``), ONE stranded record stops every entry on every
+    instrument for the rest of the session."""
+    broker = _ReportingBroker(report=[])
+    orch = _orchestrator(engine, broker)
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+    # a fill on a strike we merely hold, booked long before any of this
+    orch.orders.submit(make_order_request(client_tag="held-am", price="100"))
+    handler.handle_message(order_update("B1", status="complete", quantity=75, avg="100"))
+    handler.handle_message(order_update("HAND-0958", status="complete", quantity=75))
+    assert orch._unattributed_fills  # it IS recorded as evidence (it could have been ours)
+
+    # ...and four hours later a fresh submit for that leg goes ambiguous
+    _arm_ambiguity_at(orch, datetime.now(UTC) + timedelta(hours=4))
+
+    with capture_logs() as logs:
+        released = orch.reconcile_unknown_submits()
+
+    assert released == {"NIFTY25JAN23000CE": "absent"}  # settled, not stranded
+    assert orch.risk.unknown_submits == {}
+    assert "unknown_submit_fill_unattributed_in_flight" not in {e["event"] for e in logs}
+
+
+def test_a_fill_after_the_submit_still_blocks_the_absent_conclusion(engine):
+    """The other half of the same line: C1 must not regress."""
+    broker = _ReportingBroker(report=[])
+    orch = _orchestrator(engine, broker)
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+    _arm_ambiguity_at(orch, datetime.now(UTC) - timedelta(seconds=5))
+
+    handler.handle_message(order_update("AFTER-THE-SUBMIT", status="complete", quantity=75))
+
+    assert orch.risk.unknown_submits  # held: the fill arrived after the submit began
+    assert orch.reconcile_unknown_submits() == {}
+
+
+def test_evidence_from_the_same_second_as_the_submit_still_counts(engine):
+    """Broker stamps are coarser than ``submitted_at``'s microseconds, so the comparison opens at
+    the start of that second — the likeliest second of all."""
+    broker = _ReportingBroker(report=[])
+    orch = _orchestrator(engine, broker)
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+    now = datetime.now(UTC).replace(microsecond=500_000)
+    _arm_ambiguity_at(orch, now)
+
+    handler.handle_message(
+        order_update("SAME-SECOND", status="complete", quantity=75,
+                     at=int(now.replace(microsecond=0).timestamp() * 1e9))
+    )
+
+    assert orch.risk.unknown_submits  # not released
+    assert orch.reconcile_unknown_submits() == {}
+
+
+def test_the_in_flight_hold_is_reported_once_not_once_per_poller_pass(engine):
+    """~720 ERROR lines an hour would re-fill the channel the relevance gate just cleaned, and
+    unlike Task 9's other holding conclusions this one cannot resolve by itself."""
+    broker = _ReportingBroker(report=[])
+    orch = _orchestrator(engine, broker)
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+    _arm_ambiguity_at(orch, datetime.now(UTC) - timedelta(seconds=5))
+
+    with capture_logs() as logs:
+        # the feed's own trigger settles once, then ten poller passes re-examine the same record
+        handler.handle_message(order_update("IN-FLIGHT", status="complete", quantity=75))
+        for _ in range(10):
+            orch.reconcile_unknown_submits()
+
+    held = [e for e in logs if e["event"] == "unknown_submit_fill_unattributed_in_flight"]
+    assert len(held) == 1  # once per record, not once per pass
+    assert orch.risk.unknown_submits  # still blocked, just not re-announced
+
+
+def test_a_fill_for_an_instrument_we_traded_today_is_an_incident_after_a_restart(engine):
+    """The restart hole: for a fill to be OURS and unattributable, its order id must be one we
+    never learned — an ambiguous submit. After a restart there is no pending leg, no position and
+    no register entry, so the relevance gate would file the one remaining signal as info. The
+    day's own order rows close it, read once on the trading thread at session start."""
+    repo = Repository(engine)
+    # yesterday's process submitted this leg and died before the fill arrived
+    first = Repository(engine)
+    OrderManager(_AckOnlyBroker(), first, get_settings(), tags=OrderTagRegistry()).submit(
+        make_order_request(client_tag="pre-restart", price="100")
+    )
+
+    broker = _ReportingBroker()
+    orch = _orchestrator(engine, broker)
+    orch.start_session()  # the reborn process: this is where the day's instruments are read
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+    assert orch.positions.open_position_count() == 0
+    assert orch.risk.unknown_submits == {}
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("ID-WE-NEVER-LEARNED", status="complete", quantity=75))
+
+    errors = [e for e in logs if e["event"] == "order_feed_fill_unattributable"]
+    assert len(errors) == 1 and errors[0]["log_level"] == "error"
+    assert repo.get_order_state("pre-restart") == "ACKNOWLEDGED"
+
+
+def test_an_instrument_we_never_traded_stays_quiet_after_a_restart(engine):
+    """The cache must stay bounded to what we actually traded — not the ~100/day hand-placed
+    universe — or it reopens the noise finding it is meant to coexist with."""
+    broker = _ReportingBroker()
+    orch = _orchestrator(engine, broker)
+    orch.start_session()
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+
+    with capture_logs() as logs:
+        handler.handle_message(
+            order_update("HAND-X", status="complete", quantity=75, symbol="NIFTY25JAN99999PE",
+                         token="99999")
+        )
+
+    assert [e for e in logs if e["log_level"] == "error"] == []
+    assert "order_feed_untracked_fill" in {e["event"] for e in logs}

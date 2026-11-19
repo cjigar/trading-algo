@@ -304,6 +304,19 @@ class Repository:
             row = session.exec(stmt).first()
             return row.client_tag if row is not None else None
 
+    def orders_for_day(self, trading_day: date | None = None) -> list[OrderRow]:
+        """Every order row this process wrote today, whatever its state (indexed on trading_day).
+
+        Read once per session by the orchestrator so the order feed can still tell "a fill that
+        could be ours" from the account's hand-placed traffic after a restart: a restarted process
+        holds no pending legs, no positions and no unconfirmed-submit register, and an ambiguous
+        submit's fill carries an order id we never learned, so the day's own rows are the only
+        remaining evidence that the instrument is one of ours.
+        """
+        with Session(self._engine) as session:
+            stmt = select(OrderRow).where(OrderRow.trading_day == _today_str(trading_day))
+            return list(session.exec(stmt))
+
     def open_orders(self, trading_day: date | None = None) -> list[OrderRow]:
         with Session(self._engine) as session:
             stmt = select(OrderRow).where(
