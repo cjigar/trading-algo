@@ -46,6 +46,12 @@ def normalize_tick(msg: object, *, now: datetime | None = None) -> Tick | None:
     A missing, non-finite, zero or negative ``last_traded_price`` is not a price: it yields None,
     never a ``Tick(ltp=0)`` (marking an open short at 0 would show a fabricated profit).
 
+    Every field is read with ``getattr``, not attribute access. ``last_traded_price`` is declared
+    required on all three models, yet SENSEX's FIRST live message (token ``bse_fo|1100929``)
+    carried no such attribute at all -- a model the SDK built without validating. Attribute
+    access would raise ``AttributeError`` straight out of the websocket callback, where
+    ``FeedHandler.handle_message`` does not catch it; a priceless frame must simply be skipped.
+
     ``is_index``: ``type`` is a fixed per-class literal (``"index"`` only for ``SFeedIndex``), and
     the feed was observed delivering ``SFeedScripLite`` for ``subscribe_index()``, so neither the
     class nor ``type`` alone is reliable. We treat a tick as an index if it is an ``SFeedIndex``
@@ -54,14 +60,14 @@ def normalize_tick(msg: object, *, now: datetime | None = None) -> Tick | None:
     """
     if not isinstance(msg, _QUOTE_TYPES):
         return None
-    token = str(msg.instrument_token or "").strip()
+    token = str(getattr(msg, "instrument_token", None) or "").strip()
     if not token:
         return None
     try:
-        segment = ExchangeSegment(msg.exchange_segment)
+        segment = ExchangeSegment(getattr(msg, "exchange_segment", None))
     except ValueError:
         return None  # a segment we do not trade: do not guess one
-    ltp = _positive_price(msg.last_traded_price)
+    ltp = _positive_price(getattr(msg, "last_traded_price", None))
     if ltp is None:
         return None
     return Tick(

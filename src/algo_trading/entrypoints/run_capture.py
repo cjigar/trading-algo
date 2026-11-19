@@ -49,6 +49,45 @@ def build_capture_orchestrator() -> Orchestrator:
     )
 
 
+_CYCLE_SECONDS = 2.0
+
+
+def capture_cycle(orch, *, elapsed: float, refresh_every: float, step: float) -> float:
+    """One pass of the capture loop. Returns the new ``elapsed`` counter.
+
+    The chain refresh is what makes capture work AT ALL: it is the only call that brings in a
+    spot, and without a spot ATM never resolves, no strike is ever subscribed and not one row is
+    written -- exactly what a 2.5-minute live run produced while reporting ``feeds_attached=true``
+    and no errors. The endpoint rate-limits hard, so it runs on ``chain_eval_seconds`` rather
+    than on every pass.
+
+    Every stage is independently fail-safe: capture is a long-running read-only process and one
+    bad broker response must not end the session. Extracted from ``main``'s ``while`` so this
+    ordering and cadence are testable instead of living in a pragma-skipped loop body.
+    """
+    for event, fn in (
+        ("snapshot_flush_failed", orch.flush_snapshots),
+        ("feed_recovery_failed", orch.recover_stale_feed),
+    ):
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            log.exception(event)
+    elapsed += step
+    if elapsed >= refresh_every:
+        elapsed = 0.0
+        try:
+            # Brings in the chain's own spot (-> ATM -> subscriptions) and the OI snapshot.
+            orch.refresh_chain_snapshots()
+        except Exception:  # noqa: BLE001
+            log.exception("chain_refresh_failed")
+    try:
+        orch.write_index_spots()  # NIFTY/SENSEX spot + prev close for the dashboard ticker
+    except Exception:  # noqa: BLE001
+        log.exception("index_spot_publish_failed")
+    return elapsed
+
+
 def main() -> None:
     configure_logging()
     settings = get_settings()
@@ -72,12 +111,16 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_sigterm)
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
+    # Refresh the chain immediately on the first pass: a cold capture has no spot, so until the
+    # first option_chain call lands there is no ATM and nothing to capture.
+    refresh_every = float(max(1, settings.chain_eval_seconds))
+    elapsed = refresh_every
     try:
         while not stop["flag"]:  # pragma: no cover - long-running loop
-            orch.flush_snapshots()  # persist buffered chain snapshots
-            orch.recover_stale_feed()  # a subscription lost to the connect race self-heals here
-            orch.write_index_spots()  # live NIFTY/SENSEX spot for the dashboard ticker
-            time.sleep(2.0)
+            elapsed = capture_cycle(
+                orch, elapsed=elapsed, refresh_every=refresh_every, step=_CYCLE_SECONDS
+            )
+            time.sleep(_CYCLE_SECONDS)
     finally:
         orch.flush_snapshots()
         orch.stop_session()

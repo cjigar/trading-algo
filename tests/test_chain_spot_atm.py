@@ -242,3 +242,369 @@ def test_chain_spot_then_rest_snapshot_is_adopted_without_any_index_tick():
             for k in ("23000", "23050", "23100") for ot in ("CE", "PE")]
     assert m.apply_chain_snapshot(rows) is True
     assert m.aggregate_oi() == (300, 300)
+
+
+# -- Orchestrator: the chain spot drives the whole pipeline ----------------------------
+
+
+def _scrip_master():
+    """NIFTY (step 50) + SENSEX (step 100) options, plus each index's near-month future."""
+    def opts(name, lo, hi, step, lot):
+        return [{"pTrdSymbol": f"{name}{k}{ot}", "pSymbol": f"{name}{k}{ot}",
+                 "pSymbolName": name, "pExpiryDate": "2099-01-30", "dStrikePrice": k,
+                 "pOptionType": ot, "pInstType": "OPTIDX", "lLotSize": lot}
+                for k in range(lo, hi, step) for ot in ("CE", "PE")]
+
+    def fut(name, symbol, token, lot):
+        return {"pTrdSymbol": symbol, "pSymbol": token, "pSymbolName": name,
+                "pExpiryDate": "2099-01-30", "dStrikePrice": 0, "pOptionType": "XX",
+                "pInstType": "FUTIDX", "lLotSize": lot}
+
+    nse = ScripMaster.from_dataframe(
+        pd.DataFrame([*opts("NIFTY", 22000, 24000, 50, 75),
+                      fut("NIFTY", "NIFTY26NOVFUT", "61471", 75)]), ExchangeSegment.NSE_FO)
+    bse = ScripMaster.from_dataframe(
+        pd.DataFrame([*opts("SENSEX", 74000, 78000, 100, 20),
+                      fut("SENSEX", "SENSEX26NOVFUT", "1100929", 20)]), ExchangeSegment.BSE_FO)
+    return ScripMaster([*nse.instruments, *bse.instruments],
+                       [*nse.futures, *bse.futures])
+
+
+def _oi_settings(capture=None, traded=None):
+    from algo_trading.domain.enums import TradingMode
+
+    s = get_settings(reload=True)
+    object.__setattr__(s, "strategy", "oi_selling")
+    object.__setattr__(s, "mode", TradingMode.PAPER)
+    object.__setattr__(s, "oi_underlyings", traded or [Underlying.NIFTY])
+    object.__setattr__(s, "chain_capture_underlyings", capture or [Underlying.NIFTY])
+    object.__setattr__(s, "underlyings", [Underlying.NIFTY, Underlying.SENSEX])
+    object.__setattr__(s, "strike_window", 1)
+    object.__setattr__(s, "chain_feed_window", 0)
+    object.__setattr__(s, "strike_step", Decimal("50"))
+    object.__setattr__(s, "sensex_strike_step", Decimal("100"))
+    object.__setattr__(s, "market_holidays", [])
+    object.__setattr__(s, "snapshot_min_interval_seconds", 0)
+    object.__setattr__(s, "nifty_index_token", "26000")
+    object.__setattr__(s, "sensex_index_token", "1")
+    return s
+
+
+def _live_rows(name, lo, hi, step, exp="2099-01-30"):
+    def row(k, ot):
+        seg = "nse_fo" if name == "NIFTY" else "bse_fo"
+        return {"inst": {"neoSymbol": f"{seg}|{name}{k}{ot}", "optType": ot, "strkPrc": str(k),
+                         "exp": exp},
+                "quote": {"ltp": "100.0000", "vol": "10"},
+                "oi": {"cur": "5000" if ot == "CE" else "1000", "prev": "1"}}
+    ks = range(lo, hi + 1, step)
+    return ([row(k, "CE") for k in ks], [row(k, "PE") for k in ks])
+
+
+def _nifty_chain(spot="23050.0000", future="23068.4500"):
+    call, put = _live_rows("NIFTY", 22900, 23200, 50)
+    return _chain_resp(spot={**NIFTY_SPOT, "ltp": spot},
+                       future={**NIFTY_FUTURE, "ltp": future} if future is not None else None,
+                       call=call, put=put)
+
+
+def _sensex_chain(spot="76500.0000"):
+    call, put = _live_rows("SENSEX", 76300, 76700, 100)
+    return _chain_resp(spot={**SENSEX_SPOT, "ltp": spot},
+                       future={**SENSEX_FUTURE, "ltp": "76555.6300"}, call=call, put=put)
+
+
+class _ChainNeo:
+    """A NeoAPI stand-in that answers option_chain per underlying (no feed surface)."""
+
+    def __init__(self, **by_underlying):
+        self.by_underlying, self.calls = by_underlying, []
+
+    def option_chain(self, **kw):
+        self.calls.append(kw)
+        return self.by_underlying.get(kw["underlying"])
+
+
+def _orch(engine, neo, settings=None):
+    from algo_trading.core.orchestrator import Orchestrator
+    from algo_trading.execution.paper_broker import PaperBroker
+    from algo_trading.persistence.repositories import Repository
+
+    orch = Orchestrator(settings or _oi_settings(), scrip_master=_scrip_master(),
+                        broker=PaperBroker(), repo=Repository(engine), neo_client=neo)
+    orch.start_session()
+    # What attach_live_feeds()/_subscribe_index_futures() does on the live path, without needing
+    # a websocket: the near-month future is registered with the symbol its basis is checked against.
+    for u in (Underlying.NIFTY, Underlying.SENSEX):
+        fut = orch._scrip_master.near_month_future(u)
+        orch.register_future_token(fut.instrument_token, u, fut.trading_symbol)
+    return orch
+
+
+def _chain_of(orch, underlying=Underlying.NIFTY):
+    return orch._oi_chains[underlying]
+
+
+def test_chain_refresh_resolves_atm_with_no_index_tick_at_all(engine):
+    """THE defect: the index cash feed never ticks, so ATM has to come from the chain itself."""
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain()))
+    assert _chain_of(orch).atm is None
+    orch.refresh_chain_snapshots()
+    assert _chain_of(orch).atm == Decimal("23050")
+
+
+def test_chain_refresh_subscribes_strikes_and_writes_rows(engine):
+    """Zero rows with feeds_attached=true was the symptom; rows are the proof of the fix."""
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain()))
+    orch.refresh_chain_snapshots()
+    for k in (23000, 23050, 23100):
+        for ot in ("CE", "PE"):
+            orch.publish_tick(Tick(instrument_token=f"NIFTY{k}{ot}",
+                                   exchange_segment=ExchangeSegment.NSE_FO, ltp=Decimal("100"),
+                                   timestamp=datetime(2025, 1, 15, 10, 0, tzinfo=UTC),
+                                   oi=5000, volume=10))
+    assert orch.flush_snapshots() == 6
+    assert len(orch.repo.latest_chain_state()) == 6
+
+
+def test_rest_snapshot_is_adopted_on_the_very_first_refresh(engine):
+    """Spot must be fed BEFORE the rows: apply_chain_snapshot needs an ATM to check the band."""
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain()))
+    orch.refresh_chain_snapshots()
+    assert _chain_of(orch).oi_source == "rest"
+    assert _chain_of(orch).aggregate_oi() == (15000, 3000)  # 3 strikes in band, REST OI
+
+
+@pytest.mark.parametrize("bad", ["0", "", "abc", "nan"])
+def test_dead_spot_leaves_atm_unset_and_subscribes_nothing(bad, engine, logs):
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain(spot=bad)))
+    orch.refresh_chain_snapshots()
+    assert _chain_of(orch).atm is None
+    assert _chain_of(orch).aggregate_oi() == (0, 0)  # never (0, 0) *from* a garbage ATM band
+    assert any(e["event"] == "chain_spot_unreadable" for e in logs)
+    assert any(e["event"] == "chain_spot_rejected" for e in logs)
+
+
+def test_basis_is_recorded_from_the_same_payload(engine, logs):
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain(spot="23050.0000", future="23068.4500")))
+    orch.refresh_chain_snapshots()
+    assert orch.chain_basis() == {"NIFTY": Decimal("18.4500")}  # the measured NIFTY basis
+    assert any(e["event"] == "chain_basis" for e in logs)
+
+
+def test_future_ticks_track_atm_between_refreshes(engine):
+    """The future ticks continuously (28/25s); the chain endpoint rate-limits hard."""
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain(spot="23050.0000", future="23068.4500")))
+    orch.refresh_chain_snapshots()
+    assert _chain_of(orch).atm == Decimal("23050")
+    # future 23118.45 -> implied spot 23100: a full strike up, clear of the hysteresis
+    orch.publish_tick(Tick(instrument_token="61471", exchange_segment=ExchangeSegment.NSE_FO,
+                           ltp=Decimal("23118.4500"),
+                           timestamp=datetime(2025, 1, 15, 10, 0, tzinfo=UTC)))
+    assert _chain_of(orch).atm == Decimal("23100")
+
+
+def test_implausible_basis_is_refused_and_atm_stays_on_spot(engine, logs):
+    """A future price off by more than a strike step must not drag ATM."""
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain(spot="23050.0000", future="23500.0000")))
+    orch.refresh_chain_snapshots()
+    assert _chain_of(orch).atm == Decimal("23050")  # spot-only
+    assert orch.chain_basis() == {}
+    assert any(e["event"] == "chain_basis_implausible" for e in logs)
+    orch.publish_tick(Tick(instrument_token="61471", exchange_segment=ExchangeSegment.NSE_FO,
+                           ltp=Decimal("23500"), timestamp=datetime(2025, 1, 15, tzinfo=UTC)))
+    assert _chain_of(orch).atm == Decimal("23050")  # no basis -> the future cannot move ATM
+
+
+def test_absent_future_falls_back_to_spot_only_atm(engine, logs):
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain(future=None)))
+    orch.refresh_chain_snapshots()
+    assert _chain_of(orch).atm == Decimal("23050") and orch.chain_basis() == {}
+    assert any(e["event"] == "chain_future_unreadable" for e in logs)
+
+
+def test_future_tick_before_any_refresh_is_ignored(engine):
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain()))
+    orch.publish_tick(Tick(instrument_token="61471", exchange_segment=ExchangeSegment.NSE_FO,
+                           ltp=Decimal("23068.45"), timestamp=datetime(2025, 1, 15, tzinfo=UTC)))
+    assert _chain_of(orch).atm is None  # no basis yet: a bare future price is not a spot
+
+
+def test_future_tick_from_another_contract_is_refused_once(engine, logs):
+    """After a rollover the subscribed future and the chain's future differ; crossing them
+    would drag ATM by a whole month of basis."""
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain()))
+    orch.refresh_chain_snapshots()
+    orch.register_future_token("99999", Underlying.NIFTY, "NIFTY26DECFUT")
+    for _ in range(5):
+        orch.publish_tick(Tick(instrument_token="99999", exchange_segment=ExchangeSegment.NSE_FO,
+                               ltp=Decimal("23500"), timestamp=datetime(2025, 1, 15, tzinfo=UTC)))
+    assert _chain_of(orch).atm == Decimal("23050")
+    assert len([e for e in logs if e["event"] == "future_contract_mismatch"]) == 1
+
+
+def test_index_spots_come_from_the_chain_spot_not_the_dead_feed(engine):
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain()))
+    # what the live index cash token actually delivers: nothing at all, forever
+    orch.refresh_chain_snapshots()
+    assert orch.write_index_spots() >= 1
+    rows = {r.underlying: r for r in orch.repo.index_spots()}
+    assert Decimal(rows["NIFTY"].ltp) == Decimal("23050.0000")
+    # spot.prevClose is published as the prior-day baseline the day change is measured against
+    yesterday = datetime.now(ZoneInfo("Asia/Kolkata")).date() - timedelta(days=1)
+    assert orch.repo.prev_index_closes()["NIFTY"] == Decimal("25227.95")
+    assert Decimal(orch.repo.index_spots(trading_day=yesterday)[0].ltp) == Decimal("25227.95")
+
+
+def test_prev_close_is_published_once_not_every_cycle(engine):
+    orch = _orch(engine, _ChainNeo(NIFTY=_nifty_chain()))
+    orch.refresh_chain_snapshots()
+    calls: list[tuple] = []
+    real = orch.repo.upsert_index_spots
+    orch.repo.upsert_index_spots = lambda spots, **kw: (  # type: ignore[method-assign]
+        calls.append((spots, kw)), real(spots, **kw))[1]
+    orch.write_index_spots()
+    orch.write_index_spots()
+    assert len([c for c in calls if c[1].get("trading_day") is not None]) == 1
+
+
+def test_capture_only_underlying_also_gets_a_spot(engine):
+    """A captured-but-not-traded underlying needs the same spot, or it captures nothing."""
+    s = _oi_settings(capture=[Underlying.NIFTY, Underlying.SENSEX], traded=[Underlying.NIFTY])
+    neo = _ChainNeo(NIFTY=_nifty_chain(), SENSEX=_sensex_chain())
+    orch = _orch(engine, neo, s)
+    orch.refresh_chain_snapshots()
+    orch.refresh_chain_snapshots()
+    assert [c["underlying"] for c in neo.calls] == ["NIFTY", "SENSEX"]  # one per cycle, rotated
+    assert _chain_of(orch, Underlying.SENSEX).atm == Decimal("76500")
+
+
+# -- The live path end to end ---------------------------------------------------------
+
+
+def test_attach_live_feeds_registers_the_future_with_its_symbol(engine):
+    """The basis guard can only match contracts if the symbol is registered with the token."""
+    from tests.fake_sfeed import FakeNeoV3
+
+    class _Neo3(FakeNeoV3):
+        def option_chain(self, **kw):
+            return _nifty_chain()
+
+    orch = _orch(engine, _Neo3())
+    orch._fut_token.clear()
+    orch._fut_symbol.clear()
+    try:
+        assert orch.attach_live_feeds() is True
+        assert orch._fut_token["61471"] is Underlying.NIFTY
+        assert orch._fut_symbol["61471"] == "NIFTY26NOVFUT"
+    finally:
+        orch._coordinator.stop()
+
+
+def test_capture_writes_rows_with_the_index_feed_completely_silent(engine):
+    """``make capture`` ran 2.5 minutes live and wrote ZERO rows with feeds_attached=true.
+
+    Reproduced exactly: the feed is attached and NO index tick is ever delivered (the index cash
+    tokens never tick), only option quotes. The chain refresh must carry the spot in by itself.
+    """
+    from tests.fake_sfeed import FakeNeoV3, scrip, wait_for
+
+    class _Neo3(FakeNeoV3):
+        def option_chain(self, **kw):
+            return _nifty_chain()
+
+    neo = _Neo3()
+    orch = _orch(engine, neo)
+    try:
+        ws = neo.sockets[0] if neo.sockets else None
+        assert orch.attach_live_feeds() is True
+        ws = neo.sockets[0]
+        assert wait_for(lambda: ws.connected)
+
+        orch.refresh_chain_snapshots()  # the ONLY source of a spot
+        assert _chain_of(orch).atm == Decimal("23050")
+
+        quotes = [scrip(f"NIFTY{k}{ot}", ltp=100.0, oi=5000, volume=1000)
+                  for k in (23000, 23050, 23100) for ot in ("CE", "PE")]
+        ws.push(*quotes)
+        assert wait_for(lambda: len(orch._ltp) >= len(quotes))
+
+        assert orch.flush_snapshots() == 6
+        assert len(orch.repo.latest_chain_state()) == 6
+        assert orch.positions.open_position_count() == 0  # capture places no orders
+    finally:
+        orch._coordinator.stop()
+
+
+def test_quote_with_no_last_traded_price_attribute_is_skipped():
+    """SENSEX's FIRST live message carried no ``last_traded_price`` at all: reading it must not
+    raise out of the feed callback, and None must never be read as a number."""
+    from neo_api_client import SFeedScripLite
+
+    from algo_trading.broker.market_data import normalize_tick
+
+    msg = SFeedScripLite.model_construct(instrument_token="1100929", exchange_segment="bse_fo")
+    assert not hasattr(msg, "last_traded_price")
+    assert normalize_tick(msg) is None
+
+
+def test_feed_handler_survives_a_message_with_no_price():
+    from neo_api_client import SFeedScripLite
+
+    from algo_trading.broker.market_data import FeedHandler
+
+    got: list = []
+    handler = FeedHandler(_oi_settings(), got.append)
+    handler.handle_message(
+        SFeedScripLite.model_construct(instrument_token="1100929", exchange_segment="bse_fo"))
+    assert got == []
+    assert handler.is_stale(0.0) is False  # a priceless frame is not evidence of a live feed
+
+
+# -- The capture loop actually refreshes the chain -------------------------------------
+
+
+class _StubOrch:
+    def __init__(self):
+        self.calls: list[str] = []
+
+    def flush_snapshots(self):
+        self.calls.append("flush")
+
+    def recover_stale_feed(self):
+        self.calls.append("recover")
+
+    def write_index_spots(self):
+        self.calls.append("spots")
+
+    def refresh_chain_snapshots(self):
+        self.calls.append("refresh")
+
+
+def test_capture_cycle_refreshes_the_chain_on_its_cadence():
+    """Without this the capture entrypoint never calls option_chain at all -- and so never has
+    a spot, an ATM or a single row, which is precisely what was observed live."""
+    from algo_trading.entrypoints.run_capture import capture_cycle
+
+    orch = _StubOrch()
+    elapsed = capture_cycle(orch, elapsed=0.0, refresh_every=6.0, step=2.0)
+    assert "refresh" not in orch.calls and elapsed == 2.0
+    elapsed = capture_cycle(orch, elapsed=elapsed, refresh_every=6.0, step=2.0)
+    elapsed = capture_cycle(orch, elapsed=elapsed, refresh_every=6.0, step=2.0)
+    assert orch.calls.count("refresh") == 1 and elapsed == 0.0
+    assert set(orch.calls) == {"flush", "recover", "spots", "refresh"}
+
+
+def test_capture_cycle_never_dies_on_a_failing_stage():
+    from algo_trading.entrypoints.run_capture import capture_cycle
+
+    class _Boom(_StubOrch):
+        def refresh_chain_snapshots(self):
+            raise RuntimeError("too many request received")
+
+    orch = _Boom()
+    assert capture_cycle(orch, elapsed=10.0, refresh_every=6.0, step=2.0) == 0.0
+    assert "spots" in orch.calls  # the rest of the cycle still ran

@@ -196,6 +196,9 @@ def _rest_resp(ce_oi, pe_oi):
 def _build_neo(scrip, engine, neo):
     s = _oi_settings()
     object.__setattr__(s, "oi_underlyings", [Underlying.NIFTY])  # .env may list SENSEX too
+    # The chain refresh rotates over the CAPTURED underlyings (each needs its own spot),
+    # so pin that list too or these counters depend on the developer's .env.
+    object.__setattr__(s, "chain_capture_underlyings", [Underlying.NIFTY])
     orch = Orchestrator(s, scrip_master=scrip, broker=PaperBroker(), repo=Repository(engine),
                         neo_client=neo)
     orch.register_index_token(IDX, Underlying.NIFTY)
@@ -241,6 +244,7 @@ def test_no_neo_client_makes_no_chain_call(scrip, engine):
 def _two_underlying_orch(scrip, engine, neo):
     s = _oi_settings()
     object.__setattr__(s, "oi_underlyings", [Underlying.NIFTY, Underlying.SENSEX])
+    object.__setattr__(s, "chain_capture_underlyings", [Underlying.NIFTY, Underlying.SENSEX])
     orch = Orchestrator(s, scrip_master=scrip, broker=PaperBroker(), repo=Repository(engine),
                         neo_client=neo)
     orch.register_index_token(IDX, Underlying.NIFTY)
