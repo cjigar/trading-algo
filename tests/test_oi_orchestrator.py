@@ -310,3 +310,309 @@ def test_chain_health_exposes_both_counters(scrip, engine):
     # both are None here because this response carries no spot block at all.
     assert h["NIFTY"] == {"oi_source": "feed", "refresh_failures": 1, "refresh_failures_total": 1,
                           "band_drift_fallbacks": 0, "spot": None, "spot_age_s": None}
+
+
+# -- Task 9: the duplicate-entry window after an ambiguous submit failure -------------------
+
+
+class _AmbiguousBroker(PaperBroker):
+    """A broker whose ``place_order`` fails with the outcome UNKNOWN.
+
+    A timeout / 5xx / websocket error does not say whether the request reached the broker, so
+    ``KotakClient`` deliberately never retries it (``_WRITE_METHODS``). Every attempt is recorded
+    so a test can prove a second live order was NOT sent.
+    """
+
+    def __init__(self, *, report=None, report_error=None) -> None:
+        super().__init__()
+        self.attempts: list[str] = []
+        self.report = [] if report is None else report
+        self.report_error = report_error
+
+    def place_order(self, request):  # type: ignore[override]
+        from algo_trading.broker.base import BrokerError
+
+        self.attempts.append(request.client_tag)
+        raise BrokerError("Read timed out. (read timeout=10)")
+
+    def order_report(self):  # type: ignore[override]
+        if self.report_error is not None:
+            raise self.report_error
+        return self.report
+
+
+def _ambiguous_orch(scrip, engine, broker, **overrides):
+    s = _oi_settings()
+    for k, v in overrides.items():
+        object.__setattr__(s, k, v)
+    orch = Orchestrator(s, scrip_master=scrip, broker=broker, repo=Repository(engine))
+    orch.register_index_token(IDX, Underlying.NIFTY)
+    orch.start_session()
+    _feed_chain(orch, ce_oi=5000, pe_oi=1000)  # CE OI dominates -> short the 3-OTM CE
+    return orch
+
+
+def test_ambiguous_submit_blocks_a_second_entry(scrip, engine):
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1  # submitted once; the outcome is UNKNOWN
+
+    # OISellingStrategy is stateless and re-emits the identical signal on the next tick.
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1  # a SECOND live short for the same leg must not be sent
+
+
+def _order_row(tag, status, *, filled=0, qty=65, symbol="NIFTY23200CE"):
+    """One broker order-report row, in the shape ``normalize_order_event`` reads."""
+    return {"nOrdNo": "B1", "trdSym": symbol, "usrOrdId": tag, "ordSt": status,
+            "qty": str(qty), "fldQty": str(filled), "avgPrc": "100", "trnsTp": "S"}
+
+
+def test_block_is_released_only_when_the_broker_proves_the_order_is_absent(scrip, engine):
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+
+    orch.evaluate_oi(now=FRIDAY)
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1
+
+    # The broker read succeeded and holds no order with our tag -> it never arrived.
+    orch.refresh_broker_account()
+    assert orch.risk.unknown_submits == {}
+
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 2  # entries allowed again, and only now
+
+
+def test_block_survives_an_order_report_read_failure(scrip, engine):
+    from algo_trading.broker.base import BrokerError
+
+    broker = _AmbiguousBroker(report_error=BrokerError("Read timed out"))
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+
+    orch.refresh_broker_account()  # must not raise, must not release
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1  # a failed read proves nothing
+
+
+def test_block_survives_a_report_whose_rows_carry_no_tag(scrip, engine):
+    # Rows exist but none echoes a client tag, so OUR order's absence is unprovable.
+    broker = _AmbiguousBroker(report=[{"nOrdNo": "B9", "trdSym": "NIFTY23200CE", "ordSt": "open"}])
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+
+    orch.refresh_broker_account()
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1
+
+
+def test_block_survives_while_the_order_is_still_working_at_the_broker(scrip, engine):
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    tag = orch.risk.unknown_submits["NIFTY23200CE"].client_tag
+
+    broker.report = [_order_row(tag, "open")]  # it DID reach the broker
+    orch.refresh_broker_account()
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1
+
+
+def test_a_cancelled_unknown_order_releases_the_block(scrip, engine):
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    tag = orch.risk.unknown_submits["NIFTY23200CE"].client_tag
+
+    broker.report = [_order_row(tag, "cancelled")]  # found, nothing executed
+    orch.refresh_broker_account()
+    assert orch.risk.unknown_submits == {}
+
+
+def test_an_executed_unknown_order_is_recorded_as_a_position(scrip, engine):
+    # The hazard's other half: the order DID fill, but no feed event ever arrived for it, so
+    # open_position_count() read 0. The reconcile has to book it.
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+    assert orch.positions.open_position_count() == 0
+
+    broker.report = [_order_row(record.client_tag, "complete", filled=record.quantity,
+                                qty=record.quantity)]
+    orch.refresh_broker_account()
+
+    assert orch.risk.unknown_submits == {}
+    pos = orch.positions.position_for("NIFTY23200CE")
+    assert pos is not None and pos.side is Side.SELL  # the exposure is now visible
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1  # max_positions blocks it from here
+
+
+def test_terminal_rejection_arms_no_block_and_leaves_entries_open(scrip, engine):
+    class _RejectingBroker(PaperBroker):
+        """The broker DEFINITIVELY rejected the order: nothing was executed."""
+
+        def __init__(self):
+            super().__init__()
+            self.attempts: list[str] = []
+
+        def place_order(self, request):  # type: ignore[override]
+            from algo_trading.broker.base import OrderRejected
+
+            self.attempts.append(request.client_tag)
+            raise OrderRejected("RMS: margin shortfall", retryable=False)
+
+    broker = _RejectingBroker()
+    s = _oi_settings()
+    orch = Orchestrator(s, scrip_master=scrip, broker=broker, repo=Repository(engine))
+    orch.register_index_token(IDX, Underlying.NIFTY)
+    orch.start_session()
+    _feed_chain(orch, ce_oi=5000, pe_oi=1000)
+
+    orch.evaluate_oi(now=FRIDAY)
+    orch.evaluate_oi(now=FRIDAY)
+    assert orch.risk.unknown_submits == {}  # terminal: nothing to reconcile
+    assert len(broker.attempts) == 2        # a rejection may legitimately be retried later
+
+
+def test_block_is_scoped_to_the_instrument_not_the_strategy(scrip, engine):
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker, max_positions=3)
+
+    orch.evaluate_oi(now=FRIDAY)
+    assert broker.attempts and "NIFTY23200CE" in orch.risk.unknown_submits
+
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1  # same leg refused, with budget to spare
+
+    # ATM moves -> a DIFFERENT leg, which no unconfirmed write covers.
+    _feed_chain_at(orch, 23150, ce_oi=5000, pe_oi=1000)
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 2
+    assert set(orch.risk.unknown_submits) == {"NIFTY23200CE", "NIFTY23300CE"}
+
+
+def _feed_chain_at(orch, spot, ce_oi, pe_oi):
+    orch.publish_tick(_idx(str(spot)))
+    for k in range(spot - 250, spot + 300, 50):
+        orch.publish_tick(_opt(f"{k}CE", "100", oi=ce_oi, vol=100))
+        orch.publish_tick(_opt(f"{k}PE", "100", oi=pe_oi, vol=100))
+
+
+def test_an_unconfirmed_write_reserves_the_position_budget(scrip, engine):
+    # max_positions=1 and nothing open, but one order may already be live: a signal for a
+    # NEIGHBOURING strike must not slip through on open_position_count() == 0.
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)  # max_positions=1
+    orch.evaluate_oi(now=FRIDAY)
+    assert orch.positions.open_position_count() == 0
+
+    _feed_chain_at(orch, 23150, ce_oi=5000, pe_oi=1000)
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1
+    decision = orch.risk.check_entry(
+        next(iter(orch._oi_strategies.values())).evaluate(FRIDAY)[0]
+    )
+    assert decision.allowed is False and "unconfirmed" in decision.reason
+
+
+def _arm_block(orch, symbol="NIFTY23200CE"):
+    return orch.risk.register_unknown_submit(
+        trading_symbol=symbol, client_tag="tag-unconfirmed", side="S", quantity=65,
+        error="Read timed out. (read timeout=10)")
+
+
+def test_a_block_never_stops_the_vwap_cross_exit(scrip, engine):
+    # The worst case: the blocked instrument is the one holding a live short. Blocking its exit
+    # would trap the position behind a data problem — strictly worse than the duplicate.
+    orch = _build(scrip, engine)
+    _feed_chain(orch, ce_oi=5000, pe_oi=1000)
+    orch.evaluate_oi(now=FRIDAY)
+    assert orch.positions.open_position_count() == 1
+    _arm_block(orch)
+
+    orch.publish_tick(_opt("23200CE", "95", oi=5000))    # below VWAP -> arm
+    orch.publish_tick(_opt("23200CE", "115", oi=5000))   # cross above -> buy-to-close
+
+    assert orch.positions.open_position_count() == 0
+    assert "NIFTY23200CE" in orch.risk.unknown_submits  # still blocked for ENTRIES
+
+
+def test_a_block_never_stops_a_square_off_or_the_kill_switch(scrip, engine):
+    orch = _build(scrip, engine)
+    _feed_chain(orch, ce_oi=5000, pe_oi=1000)
+    orch.evaluate_oi(now=FRIDAY)
+    _arm_block(orch)
+
+    orch.risk.manual_halt("kill switch")
+    assert orch.risk.is_halted() is True
+    orch.square_off_all("kill switch")
+
+    assert orch.positions.open_position_count() == 0
+    assert len(orch.repo.trades_for_day()) == 2  # sell-to-open + buy-to-close
+
+
+def test_an_ambiguous_exit_failure_arms_no_entry_block(scrip, engine):
+    from structlog.testing import capture_logs
+
+    class _ExitFailsBroker(PaperBroker):
+        """Entries go through; the buy-to-close fails with an UNKNOWN outcome."""
+
+        def place_order(self, request):  # type: ignore[override]
+            from algo_trading.broker.base import BrokerError
+
+            if request.is_exit:
+                raise BrokerError("Read timed out. (read timeout=10)")
+            return super().place_order(request)
+
+    s = _oi_settings()
+    orch = Orchestrator(s, scrip_master=scrip, broker=_ExitFailsBroker(), repo=Repository(engine))
+    orch.register_index_token(IDX, Underlying.NIFTY)
+    orch.start_session()
+    _feed_chain(orch, ce_oi=5000, pe_oi=1000)
+    orch.evaluate_oi(now=FRIDAY)
+    assert orch.positions.open_position_count() == 1
+
+    with capture_logs() as logs:
+        orch.publish_tick(_opt("23200CE", "95", oi=5000))
+        orch.publish_tick(_opt("23200CE", "115", oi=5000))
+
+    # Loud, and never an entry block: gating entries on a failed EXIT would be the wrong cure.
+    assert [e for e in logs if e["event"] == "exit_order_outcome_unknown"]
+    assert orch.risk.unknown_submits == {}
+
+
+def test_every_refusal_is_a_distinct_actionable_event(scrip, engine):
+    from structlog.testing import capture_logs
+
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    with capture_logs() as logs:
+        orch.evaluate_oi(now=FRIDAY)
+    events = {e["event"] for e in logs}
+    assert {"order_submit_outcome_unknown", "entry_blocked_unknown_submit"} <= events
+
+    broker.report = [{"nOrdNo": "B9", "trdSym": "X", "ordSt": "open"}]  # no tag to match on
+    with capture_logs() as logs:
+        orch.refresh_broker_account()
+    assert "unknown_submit_reconcile_inconclusive" in {e["event"] for e in logs}
+
+    with capture_logs() as logs:
+        orch.evaluate_oi(now=FRIDAY)
+    assert "entry_blocked_pending_reconcile" in {e["event"] for e in logs}
+
+    broker.report = []
+    with capture_logs() as logs:
+        orch.refresh_broker_account()
+    assert {"unknown_submit_absent_at_broker", "unknown_submit_resolved"} <= {
+        e["event"] for e in logs}

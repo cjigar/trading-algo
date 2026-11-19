@@ -25,6 +25,11 @@ from algo_trading.persistence.repositories import Repository
 log = get_logger("execution.orders")
 
 FillCallback = Callable[[Trade], None]
+# Called with the exact leg that was sent when a submit's outcome is UNKNOWN (see
+# :meth:`OrderManager._note_unknown_outcome`). The leg — not the caller's original request — is
+# what carries the ``client_tag`` the broker actually received, and that tag is the only key a
+# reconcile against ``order_report`` can match on.
+UnknownOutcomeCallback = Callable[[OrderRequest, BaseException], None]
 
 
 def split_for_freeze(quantity: int, lot_size: int, freeze_quantity: int) -> list[int]:
@@ -48,11 +53,13 @@ class OrderManager:
         repo: Repository,
         settings: Settings,
         on_fill: FillCallback | None = None,
+        on_unknown_outcome: UnknownOutcomeCallback | None = None,
     ) -> None:
         self._broker = broker
         self._repo = repo
         self._settings = settings
         self._on_fill = on_fill
+        self._on_unknown_outcome = on_unknown_outcome
         self._pending: dict[str, OrderRequest] = {}  # client_tag -> request
 
     # -- Submission --------------------------------------------------------------------
@@ -96,6 +103,14 @@ class OrderManager:
             )
             log.warning("order_rejected", client_tag=leg.client_tag, retryable=exc.retryable)
             return None
+        except Exception as exc:  # noqa: BLE001 - classify, then re-raise unchanged
+            # NOT a rejection: the outcome is UNKNOWN. A timeout / network / 5xx / websocket
+            # failure does not say whether the request reached the broker, so this leg may
+            # already be live. The order row stays PENDING (no broker id, no feed event), so
+            # nothing downstream can see it — hence the hook, which the orchestrator uses to
+            # block further entries for this instrument until order_report settles it.
+            self._note_unknown_outcome(leg, exc)
+            raise
         # acknowledged; further transitions arrive via the order feed / paper fills
         self.handle_event(
             OrderEvent(
@@ -107,6 +122,50 @@ class OrderManager:
             )
         )
         return order_id
+
+    def _note_unknown_outcome(self, leg: OrderRequest, exc: BaseException) -> None:
+        """Announce a submit whose outcome the broker never confirmed, then notify the hook.
+
+        Loud and never silent: this is the one failure where doing nothing can cost a duplicate
+        live order. The hook is best-effort — if it raises, the original broker error still
+        propagates, and ``unknown_outcome_hook_failed`` says the entry block was NOT armed.
+        """
+        log.error(
+            "order_submit_outcome_unknown",
+            client_tag=leg.client_tag,
+            symbol=leg.instrument.trading_symbol,
+            side=leg.side.value,
+            quantity=leg.quantity,
+            is_exit=leg.is_exit,
+            error=str(exc),
+            detail="the broker may already hold this order; it is NOT re-sent. "
+                   "Reconcile against order_report before entering this instrument again",
+        )
+        try:
+            self._repo.record_audit(
+                "order_outcome_unknown",
+                str(exc),
+                {
+                    "client_tag": leg.client_tag,
+                    "trading_symbol": leg.instrument.trading_symbol,
+                    "side": leg.side.value,
+                    "quantity": leg.quantity,
+                    "is_exit": leg.is_exit,
+                },
+            )
+        except Exception:  # noqa: BLE001 - an audit write must not mask the broker error
+            log.exception("order_outcome_unknown_audit_failed", client_tag=leg.client_tag)
+        if self._on_unknown_outcome is None:
+            return
+        try:
+            self._on_unknown_outcome(leg, exc)
+        except Exception:  # noqa: BLE001 - must not mask the broker error the caller handles
+            log.exception(
+                "unknown_outcome_hook_failed",
+                client_tag=leg.client_tag,
+                symbol=leg.instrument.trading_symbol,
+                detail="the entry block was NOT armed; this instrument can be duplicated",
+            )
 
     def _drain_paper_fills(self) -> None:
         poll = getattr(self._broker, "poll_events", None)

@@ -22,7 +22,8 @@ from algo_trading.domain.enums import (
     TradingMode,
     Underlying,
 )
-from algo_trading.domain.models import Instrument, Tick, Trade
+from algo_trading.domain.models import Instrument, Signal, Tick, Trade
+from algo_trading.execution.paper_broker import PaperBroker
 from algo_trading.instruments.option_resolver import WeeklyOptionResolver
 from algo_trading.instruments.scrip_master import ScripMaster
 from algo_trading.persistence.repositories import Repository
@@ -364,3 +365,74 @@ def test_square_off_with_nothing_open_submits_no_orders(engine):
     orch.square_off_all("test")  # must not raise
 
     assert submitted == []
+
+
+# -- Task 9: the VWAP path's submit had no try/except at all --------------------------------
+
+
+class _AmbiguousBroker(PaperBroker):
+    """A broker whose ``place_order`` fails with the outcome UNKNOWN (timeout / 5xx / ws).
+
+    The request may already have reached the broker, so it is never re-sent.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.attempts: list[str] = []
+
+    def place_order(self, request):  # type: ignore[override]
+        from algo_trading.broker.base import BrokerError
+
+        self.attempts.append(request.client_tag)
+        raise BrokerError("('Connection aborted.', RemoteDisconnected(...))")
+
+
+def _vwap_signal() -> Signal:
+    return Signal(
+        underlying=Underlying.NIFTY,
+        side=Side.BUY,
+        option_type=OptionType.CE,
+        reference_price=Decimal("23200"),
+        timestamp=datetime(2025, 1, 27, 4, 0),
+        reason="breakout",
+    )
+
+
+def _ambiguous_vwap_orch(engine, broker, **overrides):
+    sm = _nifty_chain(datetime(2025, 1, 30).date(), [str(s) for s in range(22800, 23400, 50)])
+    settings = _settings()
+    for k, v in overrides.items():
+        object.__setattr__(settings, k, v)
+    orch = Orchestrator(settings, scrip_master=sm, broker=broker,
+                        strategy=VwapBreakoutStrategy(settings, breakout_window=2),
+                        repo=Repository(engine))
+    orch.register_index_token(INDEX_TOKEN, Underlying.NIFTY)
+    orch.start_session()
+    return orch
+
+
+@freeze_time("2025-01-27")
+def test_vwap_ambiguous_submit_blocks_a_second_entry(engine):
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_vwap_orch(engine, broker, max_positions=3)
+
+    orch._handle_signal(_vwap_signal())  # must not raise: the loop has to survive
+    assert len(broker.attempts) == 1
+    assert len(orch.risk.unknown_submits) == 1
+    assert orch.risk.entries_today == 0  # an unconfirmed submit is not a counted entry
+
+    orch._handle_signal(_vwap_signal())  # the strategy re-emits the identical signal
+    assert len(broker.attempts) == 1     # no second live order for the same leg
+
+
+@freeze_time("2025-01-27")
+def test_vwap_block_is_released_by_a_broker_reconcile(engine):
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_vwap_orch(engine, broker, max_positions=3)
+    orch._handle_signal(_vwap_signal())
+
+    orch.refresh_broker_account()  # PaperBroker.order_report() is empty -> never arrived
+    assert orch.risk.unknown_submits == {}
+
+    orch._handle_signal(_vwap_signal())
+    assert len(broker.attempts) == 2

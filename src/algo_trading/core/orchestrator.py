@@ -16,8 +16,9 @@ from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from algo_trading.broker.base import BrokerClient
-from algo_trading.broker.report_normalize import normalize_position_row
+from algo_trading.broker.base import BrokerClient, OrderRejected
+from algo_trading.broker.order_feed import normalize_order_event
+from algo_trading.broker.report_normalize import normalize_position_row, order_row_tag
 from algo_trading.config.secrets import KotakSecrets, load_secrets
 from algo_trading.config.settings import Settings, get_settings
 from algo_trading.core.events import EventBus, Topic
@@ -25,11 +26,19 @@ from algo_trading.domain.enums import (
     AlgoState,
     ExchangeSegment,
     OptionType,
+    OrderState,
     Side,
     TradingMode,
     Underlying,
 )
-from algo_trading.domain.models import Instrument, OrderEvent, Signal, Tick, Trade
+from algo_trading.domain.models import (
+    Instrument,
+    OrderEvent,
+    OrderRequest,
+    Signal,
+    Tick,
+    Trade,
+)
 from algo_trading.execution.exit_manager import ExitManager
 from algo_trading.execution.order_manager import OrderManager
 from algo_trading.execution.paper_broker import PaperBroker
@@ -40,7 +49,12 @@ from algo_trading.instruments.scrip_master import ScripMaster
 from algo_trading.observability.logging import get_logger
 from algo_trading.persistence.db import create_engine_from_settings
 from algo_trading.persistence.repositories import Repository
-from algo_trading.risk.risk_manager import RiskManager
+from algo_trading.risk.risk_manager import (
+    UNCONFIRMED_SUBMIT,
+    RiskDecision,
+    RiskManager,
+    UnknownSubmit,
+)
 from algo_trading.strategy.base import Strategy
 from algo_trading.strategy.candle_builder import CandleBuilder
 from algo_trading.strategy.vwap_breakout import VwapBreakoutStrategy
@@ -177,7 +191,11 @@ class Orchestrator:
             self._strategy = strategy or VwapBreakoutStrategy(self._settings)
 
         self._broker = broker or self._build_broker()
-        self._orders = OrderManager(self._broker, self._repo, self._settings, on_fill=self._on_fill)
+        self._orders = OrderManager(
+            self._broker, self._repo, self._settings,
+            on_fill=self._on_fill,
+            on_unknown_outcome=self._on_unknown_submit_outcome,
+        )
 
         self._candles: dict[str, CandleBuilder] = {
             _underlying_symbol(u): CandleBuilder(_underlying_symbol(u), self._settings.candle_timeframe_minutes)
@@ -543,6 +561,9 @@ class Orchestrator:
         except Exception:  # noqa: BLE001
             log.exception("broker_positions_mark_failed")
 
+        # ``None`` means the read FAILED, which is not the same as "no orders": the reconcile
+        # below must keep its entry blocks armed in that case rather than read absence into it.
+        report: list[dict] | None = None
         try:
             report = self._broker.order_report()
             for raw in report:
@@ -553,6 +574,15 @@ class Orchestrator:
         except Exception:  # noqa: BLE001
             log.exception("broker_orders_refresh_failed")
 
+        # Reuses the report already fetched above: the chain/order endpoints rate-limit hard, so
+        # this must not cost a second call. Deliberately NOT keyed off the summary dict, whose
+        # shape other callers assert on.
+        try:
+            self._settle_unknown_submits(report)
+        except Exception:  # noqa: BLE001 - must not stall the poller; blocks stay armed
+            log.exception("unknown_submit_reconcile_failed",
+                          pending=sorted(self._risk.unknown_submits))
+
         try:
             trades = self._broker.trade_report()
             summary["trades"] = self._repo.replace_broker_trades(trades)
@@ -560,6 +590,125 @@ class Orchestrator:
             log.exception("broker_trades_refresh_failed")
 
         return summary
+
+    # -- Unconfirmed writes: the only release path ------------------------------------
+
+    def reconcile_unknown_submits(self) -> dict[str, str]:
+        """Ask the broker whether each unconfirmed order exists, and release what it settles.
+
+        Returns ``{trading_symbol: outcome}`` for the blocks released. Fetches ``order_report``
+        itself; :meth:`refresh_broker_account` instead reuses the report it already fetched, so
+        the poller never costs a second call against a hard-rate-limited endpoint.
+        """
+        if not self._risk.unknown_submits:
+            return {}
+        try:
+            report: list[dict] | None = self._broker.order_report()
+        except Exception:  # noqa: BLE001 - a read failure proves nothing; stay blocked
+            log.exception("unknown_submit_reconcile_unavailable",
+                          pending=sorted(self._risk.unknown_submits))
+            report = None
+        return self._settle_unknown_submits(report)
+
+    def _settle_unknown_submits(self, report: list[dict] | None) -> dict[str, str]:
+        """Settle unconfirmed writes against ``report``; ``None`` means the read FAILED.
+
+        This is the ONLY path that releases an entry block armed by an ambiguous submit failure
+        — not a timer, not the next loop tick. It fails closed in every case where the report
+        cannot prove the order's fate, and each refusal to release is logged with its reason:
+
+          - read failed                 -> ``unknown_submit_reconcile_unavailable``
+          - rows carry no client tag    -> ``unknown_submit_reconcile_inconclusive``
+          - row found, still working    -> ``unknown_submit_live_at_broker``
+          - row found, unreadable       -> ``unknown_submit_row_unreadable``
+
+        It releases only on proof: the order is absent, terminal-without-execution, or executed
+        (in which case the fill is applied, so the position tracker owns the exposure and
+        ``max_positions`` takes over).
+        """
+        pending = self._risk.unknown_submits
+        if not pending:
+            return {}
+        if report is None:
+            log.error("unknown_submit_reconcile_unavailable", pending=sorted(pending),
+                      detail="order_report unreadable; entry blocks stay armed")
+            return {}
+
+        rows_by_tag: dict[str, dict] = {}
+        for raw in report:
+            if not isinstance(raw, dict):
+                continue
+            tag = order_row_tag(raw)
+            if tag:
+                rows_by_tag[tag] = raw
+
+        released: dict[str, str] = {}
+        for symbol, record in pending.items():
+            row = rows_by_tag.get(record.client_tag)
+            if row is None:
+                if report and not rows_by_tag:
+                    # The broker returned orders but none carries a tag we can match on, so this
+                    # order's ABSENCE is unproven. Fail closed: an unprovable absence must not
+                    # read as "safe to enter again".
+                    log.error("unknown_submit_reconcile_inconclusive", trading_symbol=symbol,
+                              client_tag=record.client_tag, report_rows=len(report),
+                              detail="order_report rows carry no client tag; cannot prove the "
+                                     "order is absent, so entries stay blocked")
+                    continue
+                log.warning("unknown_submit_absent_at_broker", trading_symbol=symbol,
+                            client_tag=record.client_tag, report_rows=len(report),
+                            detail="the broker holds no order with this tag; it never arrived")
+                self._close_unsent_order(record, "broker holds no order with this tag")
+                self._risk.resolve_unknown_submit(symbol, outcome="absent")
+                released[symbol] = "absent"
+                continue
+
+            event = normalize_order_event(row)
+            if event is None:
+                log.error("unknown_submit_row_unreadable", trading_symbol=symbol,
+                          client_tag=record.client_tag,
+                          detail="the matching order_report row carries neither status nor tag; "
+                                 "entries stay blocked")
+                continue
+            if event.client_tag == record.client_tag:
+                # Our order, identified by the tag we sent. Apply it so local state catches up:
+                # a fill recorded here reaches the position tracker, which is what makes
+                # max_positions able to see exposure the feed never announced.
+                self._orders.handle_event(event)
+            if event.state is OrderState.FILLED or event.filled_quantity > 0:
+                outcome = "executed"
+            elif event.state in (OrderState.REJECTED, OrderState.CANCELLED):
+                outcome = "not_executed"
+            else:
+                log.error("unknown_submit_live_at_broker", trading_symbol=symbol,
+                          client_tag=record.client_tag, state=event.state.value,
+                          broker_order_id=event.broker_order_id,
+                          detail="the order DID reach the broker and is still working; entries "
+                                 "for this instrument stay blocked")
+                continue
+            self._risk.resolve_unknown_submit(symbol, outcome=outcome)
+            released[symbol] = outcome
+        return released
+
+    def _close_unsent_order(self, record: UnknownSubmit, message: str) -> None:
+        """Mark the local PENDING row terminal for an order the broker never received.
+
+        Without this the row stays open forever and every later reconcile re-examines a ghost.
+        REJECTED is the closest terminal state the state machine has — the message records that
+        it was never actually sent, so the audit trail does not read as a broker rejection.
+        """
+        try:
+            self._orders.handle_event(
+                OrderEvent(
+                    client_tag=record.client_tag,
+                    broker_order_id=None,
+                    state=OrderState.REJECTED,
+                    timestamp=datetime.now(UTC),
+                    message=f"never reached the broker: {message}",
+                )
+            )
+        except Exception:  # noqa: BLE001 - the block release matters more than the local row
+            log.exception("unknown_submit_local_close_failed", client_tag=record.client_tag)
 
     # Tokens per quotes() request. They are joined into the URL PATH as `seg|token` pairs
     # (~18 encoded chars each), so a batch that grows with the day's squared rows would
@@ -979,7 +1128,7 @@ class Orchestrator:
     def _handle_short_signal(self, signal: Signal) -> None:
         decision = self._risk.check_entry(signal)
         if not decision.allowed:
-            log.info("entry_blocked", reason=decision.reason)
+            self._log_entry_refusal(decision)
             return
         try:
             request = self._translator.translate(signal)
@@ -989,14 +1138,20 @@ class Orchestrator:
         except Exception:  # noqa: BLE001
             log.exception("short_signal_translation_failed")
             return
+        if not self._entry_instrument_allowed(request):
+            return
         if not self._short_margin_ok(request):
             log.info("entry_blocked", reason="insufficient margin")
             return
         try:
             self._orders.submit(request)  # sell-to-open
-        except Exception:  # noqa: BLE001 - a broker/submit failure must not kill the trading loop
+        except Exception as exc:  # noqa: BLE001 - a submit failure must not kill the trading loop
+            # OrderRejected never reaches here (OrderManager converts it to a REJECTED event), so
+            # anything that does is an UNKNOWN outcome: the entry block was already armed by the
+            # on_unknown_outcome hook before this raised.
             log.exception("short_order_submit_failed",
-                          symbol=request.instrument.trading_symbol, quantity=request.quantity)
+                          symbol=request.instrument.trading_symbol, quantity=request.quantity,
+                          outcome="rejected" if isinstance(exc, OrderRejected) else "unknown")
             return  # do not count a failed submit as an entry
         self._risk.register_entry()
 
@@ -1019,7 +1174,7 @@ class Orchestrator:
     def _handle_signal(self, signal: Signal) -> None:
         decision = self._risk.check_entry(signal)
         if not decision.allowed:
-            log.info("entry_blocked", reason=decision.reason, underlying=signal.underlying.value)
+            self._log_entry_refusal(decision, underlying=signal.underlying.value)
             return
         try:
             # resolve first to learn the option token, then look up its LTP for a marketable limit
@@ -1030,8 +1185,69 @@ class Orchestrator:
         except Exception:  # noqa: BLE001 - resolution failure must not crash the loop
             log.exception("signal_translation_failed")
             return
-        self._orders.submit(request)
+        if not self._entry_instrument_allowed(request):
+            return
+        try:
+            self._orders.submit(request)
+        except Exception as exc:  # noqa: BLE001 - a submit failure must not kill the trading loop
+            # Previously this call had no try/except at all: the hazard leaked through the loop's
+            # broad except, which swallowed it without arming anything.
+            log.exception("signal_order_submit_failed",
+                          symbol=request.instrument.trading_symbol, quantity=request.quantity,
+                          outcome="rejected" if isinstance(exc, OrderRejected) else "unknown")
+            return  # do not count a failed submit as an entry
         self._risk.register_entry()
+
+    def _log_entry_refusal(self, decision: RiskDecision, **fields: Any) -> None:
+        """Report a refused entry. A refusal caused by an unconfirmed write gets its OWN event
+        name: it means an order may already be live at the broker, which a generic
+        ``entry_blocked`` at info level does not say to anyone reading the logs."""
+        if decision.code == UNCONFIRMED_SUBMIT:
+            log.warning("entry_blocked_pending_reconcile", reason=decision.reason,
+                        pending=sorted(self._risk.unknown_submits), **fields)
+            return
+        log.info("entry_blocked", reason=decision.reason, **fields)
+
+    def _entry_instrument_allowed(self, request: OrderRequest) -> bool:
+        """Last gate before an ENTRY is sent: is this exact instrument blocked by an unconfirmed
+        write? ``RiskManager.check_entry`` runs before translation and cannot know the leg.
+
+        Only entry paths call this. Exits, square-off and the kill-switch never do, so an
+        unconfirmed entry can never trap a live position.
+        """
+        decision = self._risk.check_instrument_entry(request.instrument.trading_symbol)
+        if decision.allowed:
+            return True
+        log.warning("entry_blocked_pending_reconcile",
+                    symbol=request.instrument.trading_symbol,
+                    side=request.side.value, quantity=request.quantity,
+                    reason=decision.reason,
+                    detail="refusing a duplicate order for a leg whose earlier submit may "
+                           "already be live at the broker")
+        return False
+
+    def _on_unknown_submit_outcome(self, request: OrderRequest, exc: BaseException) -> None:
+        """A submit whose outcome the broker never confirmed (the OrderManager hook).
+
+        Arms an entry block scoped to that instrument. EXITS are deliberately not blocked: an
+        ambiguous exit failure is reported loudly, but refusing to retry an exit would trap a
+        live position behind a data problem — strictly worse than the duplicate this closes.
+        """
+        symbol = request.instrument.trading_symbol
+        if request.is_exit:
+            log.error("exit_order_outcome_unknown",
+                      symbol=symbol, client_tag=request.client_tag,
+                      quantity=request.quantity, error=str(exc),
+                      detail="an EXIT may or may not have reached the broker. No entry block is "
+                             "armed — exits must never be gated. Verify the position by hand")
+            return
+        self._risk.register_unknown_submit(
+            trading_symbol=symbol,
+            client_tag=request.client_tag,
+            side=request.side.value,
+            quantity=request.quantity,
+            error=str(exc),
+        )
 
     # -- Fills & exits -----------------------------------------------------------------
 
