@@ -1376,7 +1376,10 @@ class Orchestrator:
             snap = client.option_chain_snapshot(u, count=self._settings.strike_window + 2)
             self._record_chain_spot(u, snap)  # spot first: the band guard below needs an ATM
             ok = chain.apply_chain_snapshot(snap.rows)
-            reason = "snapshot rejected"
+            # The manager names the specific cause. One opaque "snapshot rejected" covered
+            # empty / expiry-mismatch / unknown-expiry / unreadable-OI / half-covered-band / no
+            # ATM alike, and on day one those have to be separable within the first minute.
+            reason = f"snapshot rejected: {chain.last_rejection or 'unknown'}"
         except Exception as exc:  # noqa: BLE001 - degrade to the feed-derived chain
             ok, reason = False, f"call failed: {str(exc)[:200]}"
         if ok:

@@ -101,6 +101,9 @@ class OptionChainManager:
         self.coverage_short_streak = 0  # consecutive, reset on a covered read
         self._expiry_cache: tuple[date, date | None] | None = None
         self._rest_max_age = 3.0 * max(1, settings.chain_eval_seconds)
+        # Why the last REST snapshot was refused, for the caller's own counter line. None once a
+        # snapshot has been adopted.
+        self.last_rejection: str | None = None
 
     @property
     def rest_max_age(self) -> float:
@@ -307,23 +310,68 @@ class OptionChainManager:
         one, are REJECTED, not skipped) and covers every strike of the strategy band on both sides.
         Anything else is rejected (logged) and the feed-derived chain keeps driving -- a partial
         REST chain must never replace a fuller feed one. Returns whether it was adopted.
+
+        Every rejection carries a DISTINCT ``reason``, and ``last_rejection`` holds it for the
+        caller's own counter. The no-ATM case used to return False with no line of any level, and
+        every other cause -- empty, expiry mismatch, unknown expected expiry, unreadable OI, a
+        half-covered band -- was reported identically. On day one those must be separable inside
+        the first minute: no ATM yet is ordinary startup, "every row is another expiry" is a
+        resolver bug, and a hole in the band is a degraded but working chain.
         """
-        if self._atm is None:
-            return False
         want = self._resolver.current_week_expiry(self._underlying)
         usable = {
             (r["strike"], OptionType(r["option_type"])): int(r["oi"]) for r in rows
             if r.get("oi") and want is not None and r.get("expiry") == want
         }
         expiry_mismatch = sum(1 for r in rows if want is None or r.get("expiry") != want)
-        if not rows or not self._covers_band(usable):
+        reason, extra = self._snapshot_rejection(rows, usable, want, expiry_mismatch)
+        if reason is not None:
+            self.last_rejection = reason
             log.warning("option_chain_snapshot_rejected", underlying=self._underlying.value,
-                        rows=len(rows), usable=len(usable), expiry_mismatch=expiry_mismatch,
-                        expected_expiry=str(want), atm=str(self._atm))
+                        reason=reason, rows=len(rows), usable=len(usable),
+                        expiry_mismatch=expiry_mismatch, expected_expiry=str(want),
+                        atm=str(self._atm) if self._atm is not None else None, **extra)
             return False
+        self.last_rejection = None
         self._rest = (time.monotonic(), usable)
         self._drift_consecutive = 0
         return True
+
+    def _snapshot_rejection(
+        self,
+        rows: list[dict],
+        usable: dict[tuple[Decimal, OptionType], int],
+        want: date | None,
+        expiry_mismatch: int,
+    ) -> tuple[str | None, dict]:
+        """``(reason, extra log fields)`` for a snapshot, or ``(None, {})`` when it is adoptable.
+
+        Ordered most-fundamental first, so the reason names the cause nearest the root rather
+        than the symptom it produces downstream (no ATM makes the band unknowable, an unknown
+        expiry makes every row a mismatch, and a mismatch makes the OI unreadable).
+        """
+        if self._atm is None:
+            return "no_atm", {}
+        if not rows:
+            return "empty", {}
+        if want is None:
+            return "expiry_unknown", {}
+        if not usable and expiry_mismatch:
+            return "expiry_mismatch", {}
+        if not usable:
+            return "no_usable_oi", {}
+        strikes = self._band_strikes()
+        if not strikes:
+            return "band_unknown", {}
+        missing_ce = sum(1 for k in strikes if (k, OptionType.CE) not in usable)
+        missing_pe = sum(1 for k in strikes if (k, OptionType.PE) not in usable)
+        if missing_ce or missing_pe:
+            return "band_incomplete", {
+                "band_strikes": len(strikes),
+                "missing_ce": missing_ce,
+                "missing_pe": missing_pe,
+            }
+        return None, {}
 
     def _rest_state(self) -> str:
         """``fresh`` (usable now), ``stale``, ``drifted`` (live band no longer covered) or ``none``."""
