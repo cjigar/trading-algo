@@ -776,6 +776,30 @@ def test_reconnects_are_rate_limited_by_cooldown(engine):
     assert coord.reconnects == 2
 
 
+def test_the_order_feed_is_revived_even_while_quotes_are_healthy(engine):
+    """The order feed cannot go stale (no orders means no frames), so its recovery must not be
+    gated on the quote feed's staleness — otherwise a dead order feed stays dead all session
+    while ticks keep flowing and everything reports healthy."""
+    coord = _FakeCoordinator(stale=False)
+    orch = _orch_with_coordinator(engine, coord)
+
+    assert orch.recover_stale_feed(now=100.0) is False  # no quote reconnect: it is not stale
+
+    assert coord.ensures == 1
+    assert coord.reconnects == 0
+
+
+def test_an_order_feed_revival_failure_does_not_block_quote_recovery(engine):
+    coord = _FakeCoordinator(stale=True, ensure_error=RuntimeError("order feed refused"))
+    orch = _orch_with_coordinator(engine, coord)
+
+    with capture_logs() as logs:
+        assert orch.recover_stale_feed(now=100.0) is True
+
+    assert coord.reconnects == 1
+    assert "order_feed_ensure_failed" in {e["event"] for e in logs}
+
+
 def test_failed_reconnect_still_starts_the_cooldown(engine):
     """A broker-side outage must not spin: a failed attempt waits like a successful one."""
     coord = _FakeCoordinator(stale=True, reconnect_ok=False)

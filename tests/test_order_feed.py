@@ -411,3 +411,134 @@ def test_an_exit_fill_is_attributed_too(wiring):
     assert len(fills) == 1
     assert fills[0].side is Side.SELL
     assert fills[0].instrument.underlying is Underlying.NIFTY
+
+# -- Through the orchestrator: exits arm, and Task 9 settles faster --------------------
+
+
+def _orchestrator(engine, broker):
+    """A vwap-mode orchestrator with a broker that acknowledges and never fills."""
+    from algo_trading.config.settings import get_settings as _get_settings
+    from algo_trading.core.orchestrator import Orchestrator
+    from algo_trading.domain.enums import TradingMode
+    from algo_trading.instruments.scrip_master import ScripMaster
+    from algo_trading.strategy.vwap_breakout import VwapBreakoutStrategy
+
+    settings = _get_settings(reload=True)
+    object.__setattr__(settings, "strategy", "vwap_breakout")
+    object.__setattr__(settings, "mode", TradingMode.PAPER)
+    return Orchestrator(
+        settings,
+        scrip_master=ScripMaster([make_instrument()]),
+        broker=broker,
+        strategy=VwapBreakoutStrategy(settings),
+        repo=Repository(engine),
+    )
+
+
+def test_a_feed_fill_arms_the_exit(engine):
+    """Why this task blocks live arming: with no order feed the fill is invisible between 5s
+    reconciles, so ``ExitManager`` never arms and the position carries no stop-loss or target."""
+    broker = _AckOnlyBroker()
+    orch = _orchestrator(engine, broker)
+    handler = OrderFeedHandler(on_event=orch.publish_order_event, registry=orch.order_tags)
+
+    ids = orch.orders.submit(make_order_request(client_tag="x-1", price="100", side=Side.BUY))
+    assert orch.exits.state_for(SYMBOL) is None  # acknowledged only: nothing to manage yet
+    assert orch.positions.open_position_count() == 0
+
+    handler.handle_message(order_update(ids[0], status="complete", quantity=75, avg="101"))
+
+    state = orch.exits.state_for(SYMBOL)
+    assert state is not None
+    assert state.quantity == 75
+    assert state.entry_price == Decimal("101")
+    assert state.stop_price < Decimal("101") < state.target_price
+    assert orch.positions.open_position_count() == 1
+
+
+class _ReportingBroker(_AckOnlyBroker):
+    """Counts ``order_report`` reads: that endpoint is hard rate-limited."""
+
+    def __init__(self, report: list[dict] | None = None) -> None:
+        super().__init__()
+        self.report = [] if report is None else report
+        self.report_calls = 0
+
+    def order_report(self):  # type: ignore[override]
+        self.report_calls += 1
+        return self.report
+
+
+def _arm_ambiguity(orch, *, symbol: str = "NIFTY25JAN23000CE", tag: str = "amb-1"):
+    return orch.risk.register_unknown_submit(
+        trading_symbol=symbol,
+        instrument_token="11536",
+        client_tag=tag,
+        side="B",
+        quantity=75,
+        error="Read timed out. (read timeout=10)",
+        submitted_at=datetime.now(UTC),
+    )
+
+
+def test_an_unattributable_fill_settles_an_open_ambiguity_through_task_nines_rule(engine):
+    """On an ambiguous submit we never got an order id, so the feed necessarily delivers one in
+    no map. The fill is used as a TRIGGER for the existing unknown-submit settlement — the
+    feed invents no second matcher, so the two mechanisms cannot disagree."""
+    broker = _ReportingBroker(report=[])  # the broker holds no such order: proven absent
+    orch = _orchestrator(engine, broker)
+    handler = OrderFeedHandler(
+        on_event=orch.publish_order_event,
+        registry=orch.order_tags,
+        on_unattributed=orch._on_unattributed_order_fill,
+    )
+    _arm_ambiguity(orch)
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("NOT-IN-ANY-MAP", status="complete", quantity=75))
+
+    assert broker.report_calls == 1  # settled now rather than waiting for the 5s poller
+    assert orch.risk.unknown_submits == {}  # released by Task 9's own rule
+    kinds = {e["event"] for e in logs}
+    assert "order_feed_fill_unattributable" in kinds  # still reported loudly
+    assert "unattributed_fill_triggering_reconcile" in kinds
+    assert "unknown_submit_absent_at_broker" in kinds  # Task 9's event, not a new one
+
+
+def test_an_unattributable_fill_with_no_open_ambiguity_costs_no_broker_read(engine):
+    """This account is also traded by hand, so most unattributable frames are not ours. With no
+    ambiguity open there is nothing to settle and the hard-rate-limited report is not read."""
+    broker = _ReportingBroker()
+    orch = _orchestrator(engine, broker)
+    handler = OrderFeedHandler(
+        on_event=orch.publish_order_event,
+        registry=orch.order_tags,
+        on_unattributed=orch._on_unattributed_order_fill,
+    )
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("SOMEBODY-ELSE", status="complete", quantity=75))
+
+    assert broker.report_calls == 0
+    assert "unattributed_fill_no_open_ambiguity" in {e["event"] for e in logs}
+
+
+def test_feed_driven_settlement_is_rate_limited(engine):
+    """``order_report`` rate-limits hard; a burst of unattributable fills must not become a
+    burst of reads. The 5s poller still settles whatever this defers."""
+    broker = _ReportingBroker(report=[{"nOrdNo": "OTHER", "ordSt": "open"}])
+    orch = _orchestrator(engine, broker)
+    handler = OrderFeedHandler(
+        on_event=orch.publish_order_event,
+        registry=orch.order_tags,
+        on_unattributed=orch._on_unattributed_order_fill,
+    )
+    _arm_ambiguity(orch)
+
+    handler.handle_message(order_update("X1", status="complete", quantity=75))
+    with capture_logs() as logs:
+        handler.handle_message(order_update("X2", status="complete", quantity=75))
+
+    assert broker.report_calls == 1
+    assert "unattributed_fill_settle_deferred" in {e["event"] for e in logs}
+    assert "NIFTY25JAN23000CE" in orch.risk.unknown_submits  # still blocked: nothing proven

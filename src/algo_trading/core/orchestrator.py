@@ -215,11 +215,20 @@ class Orchestrator:
             self._strategy = strategy or VwapBreakoutStrategy(self._settings)
 
         self._broker = broker or self._build_broker()
+        # broker_order_id -> client_tag. ONE registry, shared by the order manager (which writes
+        # it at submit time) and the live order feed (which reads it to attribute a frame that
+        # carries no tag of any kind). The resolver is its persisted half, so fills can still be
+        # attributed by a process that restarted mid-order.
+        self._order_tags = OrderTagRegistry(resolver=self._repo.client_tag_for_broker_order_id)
         self._orders = OrderManager(
             self._broker, self._repo, self._settings,
             on_fill=self._on_fill,
             on_unknown_outcome=self._on_unknown_submit_outcome,
+            tags=self._order_tags,
         )
+        # Monotonic time of the last feed-driven unknown-submit settlement, so a burst of
+        # unattributable fills cannot turn into a burst of order_report reads.
+        self._last_unattributed_settle: float | None = None
 
         self._candles: dict[str, CandleBuilder] = {
             _underlying_symbol(u): CandleBuilder(_underlying_symbol(u), self._settings.candle_timeframe_minutes)
@@ -283,8 +292,14 @@ class Orchestrator:
     def publish_tick(self, tick: Tick) -> None:
         self._bus.publish(Topic.TICK, tick)
 
-    def publish_order_event(self, event: OrderEvent) -> None:
-        self._bus.publish(Topic.ORDER_EVENT, event)
+    def publish_order_event(self, event: OrderEvent) -> bool:
+        """Apply an order event. True when a subscriber RECORDED a fill for it.
+
+        The order feed reads that answer: an attributed fill that books nothing means the
+        position tracker cannot see live exposure and exits cannot arm, which is an incident the
+        feed reports loudly rather than a value to discard.
+        """
+        return any(result is True for result in self._bus.publish(Topic.ORDER_EVENT, event))
 
     def register_index_token(self, token: str, underlying: Underlying) -> None:
         self._underlying_token[token] = underlying
@@ -352,6 +367,8 @@ class Orchestrator:
             self._neo_client,
             on_tick=self.publish_tick,
             on_order_event=self.publish_order_event,
+            order_tags=self._order_tags,
+            on_unattributed_order=self._on_unattributed_order_fill,
         )
         # Map each configured index token to its underlying so index ticks build candles.
         subscribed = []
@@ -410,8 +427,20 @@ class Orchestrator:
         production. ``stale_feed_seconds`` decides "quiet for too long"; attempts are spaced by
         ``feed_recover_cooldown_seconds`` so a genuinely idle market (or a broker-side outage)
         cannot turn this into a reconnect loop.
+
+        It also revives the ORDER feed, which is a separate socket with no heartbeat of its own:
+        no orders means no frames, so staleness cannot be measured for it and nothing else in
+        the loop would notice its run had ended. ``ensure_order_feed`` is idempotent, gated on
+        the feed window and rate-limited, and runs before the staleness check because a dead
+        order feed is invisible while quotes keep flowing.
         """
-        if self._coordinator is None or not self._coordinator.is_stale():
+        if self._coordinator is None:
+            return False
+        try:
+            self._coordinator.ensure_order_feed()
+        except Exception:  # noqa: BLE001 - must never stop the quote feed's own recovery
+            log.exception("order_feed_ensure_failed")
+        if not self._coordinator.is_stale():
             return False
         now = now if now is not None else time.monotonic()
         cooldown = self._settings.feed_recover_cooldown_seconds
@@ -1475,6 +1504,66 @@ class Orchestrator:
             submitted_at=submitted_at,
         )
 
+    def _on_unattributed_order_fill(self, report: UnattributedOrder) -> None:
+        """A FILL arrived on the order feed that no client tag could be resolved for.
+
+        The feed has already reported it at error level; this decides whether it can be settled.
+        It deliberately does NOT match the fill to a pending order itself: on an ambiguous submit
+        we never received an order id, so the feed necessarily delivers one that is in no map,
+        and Task 9 already owns the time-windowed match (instrument + side + quantity at or after
+        the submit began, tag-confirmed where possible). A second matcher here would race it.
+
+        So the feed is used as a TRIGGER, not as a rule: when an ambiguity window is open it
+        settles that register NOW against ``order_report`` instead of waiting out the 5s poller,
+        which is the faster, more precise signal the brief asks for. With no window open there is
+        nothing to settle — the fill belongs to an order this process never submitted (this
+        account is also traded by hand), and the feed's own error line is the whole report.
+
+        ``order_report`` is hard rate-limited, so the settle is spaced by
+        ``feed_recover_cooldown_seconds``; the poller still settles it either way.
+        """
+        pending = self._risk.unknown_submits
+        if not pending:
+            log.warning(
+                "unattributed_fill_no_open_ambiguity",
+                broker_order_id=report.broker_order_id,
+                trading_symbol=report.trading_symbol,
+                filled=report.filled_quantity,
+                detail="no unconfirmed submit is open, so this fill is not one of ours to "
+                       "settle; it was NOT booked",
+            )
+            return
+        now = time.monotonic()
+        last = self._last_unattributed_settle
+        cooldown = self._settings.feed_recover_cooldown_seconds
+        if last is not None and (now - last) < cooldown:
+            log.warning(
+                "unattributed_fill_settle_deferred",
+                broker_order_id=report.broker_order_id,
+                trading_symbol=report.trading_symbol,
+                pending=sorted(pending),
+                detail="an unknown-submit reconcile ran moments ago; order_report is rate "
+                       "limited, so the poller settles this one. Entry blocks stay armed",
+            )
+            return
+        self._last_unattributed_settle = now
+        log.warning(
+            "unattributed_fill_triggering_reconcile",
+            broker_order_id=report.broker_order_id,
+            trading_symbol=report.trading_symbol,
+            filled=report.filled_quantity,
+            pending=sorted(pending),
+            detail="an unattributable FILL arrived while a submit is unconfirmed; settling that "
+                   "register against order_report now rather than waiting for the poller",
+        )
+        try:
+            released = self.reconcile_unknown_submits()
+        except Exception:  # noqa: BLE001 - the feed thread must survive; blocks stay armed
+            log.exception("unattributed_fill_reconcile_failed", pending=sorted(pending))
+            return
+        log.warning("unattributed_fill_reconcile_result", released=released,
+                    still_blocked=sorted(self._risk.unknown_submits))
+
     # -- Fills & exits -----------------------------------------------------------------
 
     def _on_fill(self, trade: Trade) -> None:
@@ -1633,3 +1722,16 @@ class Orchestrator:
     @property
     def repo(self) -> Repository:
         return self._repo
+
+    @property
+    def orders(self) -> OrderManager:
+        return self._orders
+
+    @property
+    def exits(self) -> ExitManager:
+        return self._exits
+
+    @property
+    def order_tags(self) -> OrderTagRegistry:
+        """The ``broker_order_id -> client_tag`` map the order feed attributes fills through."""
+        return self._order_tags
