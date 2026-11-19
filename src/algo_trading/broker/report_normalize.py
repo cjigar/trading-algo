@@ -105,6 +105,22 @@ def _parse_ts(v: Any) -> datetime | None:
     return None
 
 
+# Candidate columns carrying OUR client tag on an order-report row: the ``tag`` sent with
+# place_order, echoed back as ``usrOrdId`` on some endpoints and ``tag`` on others.
+ORDER_TAG_CANDIDATES = ["tag", "usrOrdId", "client_tag", "userOrderId"]
+
+
+def order_row_tag(raw: dict) -> str:
+    """Our client tag as echoed on an order-report row, or ``""`` when it carries none.
+
+    The empty string is load-bearing. A report whose rows carry no tag cannot prove that a
+    given order of OURS is absent, and a caller deciding whether a possibly-live order exists
+    has to fail closed on that rather than read absence into it.
+    """
+    value = _pick(raw, ORDER_TAG_CANDIDATES)
+    return "" if value is None else str(value).strip()
+
+
 def normalize_order_row(raw: dict) -> dict | None:
     """Normalize a broker order-report row into fields for record_broker_order, or None."""
     order_id = _pick(raw, ORDER_FIELD_CANDIDATES["order_id"])

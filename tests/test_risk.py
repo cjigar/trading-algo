@@ -108,3 +108,106 @@ def test_kill_switch_not_triggered_below_cap(engine):
     rm.start_session()
     assert rm.evaluate_kill_switch() is False
     assert rm.is_halted() is False
+
+
+# -- Unconfirmed writes: the register that closes the duplicate-entry window ----------------
+
+
+def _rm(engine, **overrides):
+    rm = RiskManager(_settings(**overrides), Repository(engine), PositionTracker())
+    rm.start_session()
+    return rm
+
+
+def _register(rm, symbol="NIFTY23200CE", tag="alg-0001"):
+    return rm.register_unknown_submit(trading_symbol=symbol, client_tag=tag, side="S",
+                                      quantity=75, error="Read timed out. (read timeout=10)")
+
+
+def test_unknown_submit_blocks_entries_for_that_instrument_only(engine):
+    rm = _rm(engine, max_positions=5, max_trades_per_day=10)
+    _register(rm)
+    blocked = rm.check_instrument_entry("NIFTY23200CE")
+    assert blocked.allowed is False and "alg-0001" in blocked.reason
+    assert rm.check_instrument_entry("NIFTY23300CE").allowed is True  # a different leg
+
+
+def test_unknown_submit_reserves_a_position_slot(engine):
+    # open_position_count() is 0 — no fill event can arrive for an order we have no id for —
+    # so without the reservation max_positions=1 would wave a second entry through.
+    rm = _rm(engine, max_positions=1, max_trades_per_day=10)
+    assert rm.check_entry(_signal()).allowed is True
+    _register(rm)
+    decision = rm.check_entry(_signal())
+    assert decision.allowed is False
+    assert decision.code == "unconfirmed_submit" and "NIFTY23200CE" in decision.reason
+
+
+def test_unknown_submit_is_naive_utc_and_audited(engine):
+    repo = Repository(engine)
+    rm = RiskManager(_settings(), repo, PositionTracker())
+    rm.start_session()
+    record = _register(rm)
+    assert record.at.tzinfo is None  # naive UTC, as everything persisted here is
+    assert record.at <= datetime.now(UTC).replace(tzinfo=None)
+    kinds = {e.event_type for e in repo.audit_events()}
+    assert "entry_blocked_unknown_submit" in kinds
+
+
+def test_resolving_an_unknown_submit_releases_the_block(engine):
+    repo = Repository(engine)
+    rm = RiskManager(_settings(max_positions=1), repo, PositionTracker())
+    rm.start_session()
+    _register(rm)
+    released = rm.resolve_unknown_submit("NIFTY23200CE", outcome="absent")
+
+    assert released is not None and released.client_tag == "alg-0001"
+    assert rm.unknown_submits == {}
+    assert rm.check_entry(_signal()).allowed is True
+    assert rm.check_instrument_entry("NIFTY23200CE").allowed is True
+    assert "unknown_submit_resolved" in {e.event_type for e in repo.audit_events()}
+    assert rm.resolve_unknown_submit("NIFTY23200CE", outcome="absent") is None  # idempotent
+
+
+def test_re_arming_keeps_the_first_record_so_the_reconcile_key_survives(engine):
+    rm = _rm(engine, max_positions=5, max_trades_per_day=10)
+    first = _register(rm)
+    second = _register(rm, tag="alg-0002")
+    assert second is first  # the tag the reconcile matches on must not be overwritten
+    assert rm.unknown_submits["NIFTY23200CE"].client_tag == "alg-0001"
+
+
+def test_unknown_submits_register_is_a_copy(engine):
+    rm = _rm(engine, max_positions=5, max_trades_per_day=10)
+    _register(rm)
+    rm.unknown_submits.clear()  # a caller must not be able to disarm the block by accident
+    assert rm.check_instrument_entry("NIFTY23200CE").allowed is False
+
+
+def test_max_positions_reason_is_unchanged_when_nothing_is_unconfirmed(engine):
+    repo = Repository(engine)
+    pt = PositionTracker()
+    inst = make_instrument()
+    pt.on_fill(Trade(client_tag="a", broker_order_id="B", instrument=inst, side=Side.BUY,
+                     quantity=75, price=Decimal("100")))
+    rm = RiskManager(_settings(max_positions=1), repo, pt)
+    rm.start_session()
+    decision = rm.check_entry(_signal())
+    assert decision.allowed is False
+    assert decision.reason == "max concurrent positions reached" and decision.code == ""
+
+
+def test_an_unconfirmed_write_never_blocks_the_kill_switch(engine):
+    repo = Repository(engine)
+    pt = PositionTracker()
+    inst = make_instrument()
+    pt.on_fill(Trade(client_tag="a", broker_order_id="B", instrument=inst, side=Side.BUY,
+                     quantity=75, price=Decimal("100")))
+    pt.on_price(inst.instrument_token, Decimal("20"))  # (20-100)*75 = -6000
+    rm = RiskManager(_settings(daily_loss_cap=Decimal("5000")), repo, pt)
+    rm.start_session()
+    _register(rm)
+
+    assert rm.evaluate_kill_switch() is True
+    assert rm.is_halted() is True
+    assert rm.state is AlgoState.HALTED

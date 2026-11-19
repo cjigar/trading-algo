@@ -56,3 +56,25 @@ def test_net_zero_position_is_returned_not_dropped():
 
 def test_missing_trading_symbol_returns_none():
     assert normalize_position_row({"tok": "t1", "flBuyQty": "75"}) is None
+
+
+# -- order_row_tag: proving an order is OURS (or that absence is unprovable) ----------------
+
+
+def test_order_row_tag_reads_every_candidate_column_case_insensitively():
+    from algo_trading.broker.report_normalize import order_row_tag
+
+    assert order_row_tag({"tag": "alg-1"}) == "alg-1"
+    assert order_row_tag({"usrOrdId": " alg-2 "}) == "alg-2"
+    assert order_row_tag({"USRORDID": "alg-3"}) == "alg-3"
+    assert order_row_tag({"client_tag": "alg-4"}) == "alg-4"
+    assert order_row_tag({"tag": "alg-5", "usrOrdId": "alg-6"}) == "alg-5"  # first match wins
+
+
+def test_order_row_tag_is_empty_when_the_row_carries_none():
+    # Load-bearing: a row with no tag cannot prove one of OUR orders is absent.
+    from algo_trading.broker.report_normalize import order_row_tag
+
+    assert order_row_tag({"nOrdNo": "B1", "trdSym": "NIFTY23200CE"}) == ""
+    assert order_row_tag({"tag": None}) == ""
+    assert order_row_tag({"tag": ""}) == ""
