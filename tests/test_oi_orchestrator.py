@@ -308,8 +308,10 @@ def test_chain_health_exposes_both_counters(scrip, engine):
     h = orch.chain_health()
     # The chain spot is the only ATM input in the system, so its value and age are reported too;
     # both are None here because this response carries no spot block at all.
+    # band_covered is False with no ATM: an unknown band is never reported as covered.
     assert h["NIFTY"] == {"oi_source": "feed", "refresh_failures": 1, "refresh_failures_total": 1,
-                          "band_drift_fallbacks": 0, "spot": None, "spot_age_s": None}
+                          "band_drift_fallbacks": 0, "band_covered": False, "coverage_blocks": 0,
+                          "spot": None, "spot_age_s": None}
 
 
 # -- Task 9: the duplicate-entry window after an ambiguous submit failure -------------------

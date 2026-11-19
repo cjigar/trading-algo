@@ -1197,9 +1197,16 @@ class Orchestrator:
         return {u.value: s.basis for u, s in self._chain_spot.items() if s.basis is not None}
 
     def chain_health(self) -> dict[str, dict[str, Any]]:
-        """Per traded underlying: where the strategy's OI currently comes from, how often the
-        REST chain has failed to refresh or drifted off the live band, and the chain spot with
-        its age.
+        """Per traded underlying: where the strategy's OI currently comes from, whether that
+        source covers the whole OI band right now, how often the REST chain has failed to
+        refresh or drifted off the live band, how many entries the band being short has
+        refused, and the chain spot with its age.
+
+        ``band_covered`` is the degraded mode's own health: on the feed fallback the OI sums
+        look identical whether the band is whole or half-missing, so "is the number the
+        decision is made from complete?" has to be answerable from here, not only from the logs.
+        ``coverage_blocks`` counts the ENTRIES that refusal has cost -- a block that nobody can
+        see is the failure mode this branch exists to remove.
 
         The spot is reported because it is now the ONLY ATM input in the system: "is the one
         input everything depends on still arriving?" has to be answerable from here. ``spot`` is
@@ -1217,6 +1224,8 @@ class Orchestrator:
                 "refresh_failures": self.chain_refresh_failures.get(u, 0),
                 "refresh_failures_total": self.chain_refresh_failures_total.get(u, 0),
                 "band_drift_fallbacks": chain.band_drift_fallbacks,
+                "band_covered": chain.band_coverage().complete,
+                "coverage_blocks": chain.feed_coverage_blocks,
                 "spot": str(spot.ltp) if spot is not None else None,
                 "spot_age_s": round(now - spot.at, 1) if spot is not None else None,
             }

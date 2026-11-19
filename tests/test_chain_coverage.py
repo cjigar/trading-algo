@@ -395,3 +395,12 @@ def test_short_coverage_blocks_only_the_entry_leaving_an_open_short_exitable(scr
     orch.publish_tick(_opt_tick("23200CE", 5000, ltp="95"))
     orch.publish_tick(_opt_tick("23200CE", 5000, ltp="115"))
     assert orch.positions.open_position_count() == 0
+
+
+def test_chain_health_reports_coverage(scrip, engine):
+    orch = _orch(scrip, engine)
+    _feed_orch(orch, skip={(22800, "PE")})
+    orch.evaluate_oi(now=FRIDAY)
+    h = orch.chain_health()["NIFTY"]
+    assert h["band_covered"] is False
+    assert h["coverage_blocks"] == 1
