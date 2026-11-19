@@ -931,3 +931,69 @@ def test_an_instrument_we_never_traded_stays_quiet_after_a_restart(engine):
 
     assert [e for e in logs if e["log_level"] == "error"] == []
     assert "order_feed_untracked_fill" in {e["event"] for e in logs}
+
+
+# -- An unbooked FILLED QUANTITY is loud, whatever state carries it (Critical 1) -------
+
+
+def test_a_partial_fill_that_books_nothing_is_reported_as_an_unbooked_fill(wiring):
+    """Kotak reports a partial as ``ordSt="open"`` with ``fldQty < qty``, so the state is
+    ACKNOWLEDGED and ``handle_event`` books nothing: no trade, no position, no exit, no counter.
+
+    The incident detector used the IDENTICAL predicate as the booking test, so a filled quantity
+    nobody booked produced NO log line of any level. 25 lots are live at the broker and the only
+    operator signal is this line.
+    """
+    om, handler, fills, repo, _registry, _broker = wiring()
+    om.submit(make_order_request(client_tag="t-partial", quantity=75, price="100"))
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("B1", status="open", quantity=75, filled=25))
+
+    assert fills == []  # the minimum patch deliberately does NOT book the partial
+    unbooked = [e for e in logs if e["event"] == "order_feed_fill_not_booked"]
+    assert len(unbooked) == 1, f"a filled quantity nobody booked must be loud; got {logs}"
+    assert unbooked[0]["log_level"] == "error"
+    assert unbooked[0]["filled"] == 25
+    assert unbooked[0]["client_tag"] == "t-partial"
+    assert unbooked[0]["state"] == "ACKNOWLEDGED"  # says WHY nothing booked it
+
+
+def test_a_cancelled_frame_still_carrying_a_filled_quantity_is_reported(wiring):
+    """The remainder is cancelled and the row leaves ``open_orders()`` reading as "nothing
+    happened", while the filled part is live at the broker. That transition must not be silent."""
+    om, handler, fills, repo, _registry, _broker = wiring()
+    om.submit(make_order_request(client_tag="t-cxl", quantity=75, price="100"))
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("B1", status="cancelled", quantity=75, filled=25))
+
+    assert repo.get_order_state("t-cxl") == "CANCELLED"
+    assert repo.open_orders() == []  # the row reads as "nothing happened" -- hence the line
+    unbooked = [e for e in logs if e["event"] == "order_feed_fill_not_booked"]
+    assert len(unbooked) == 1 and unbooked[0]["filled"] == 25
+
+
+def test_a_zero_quantity_acknowledgement_is_not_reported_as_an_unbooked_fill(wiring):
+    """The widened predicate must not make every ordinary ack an incident: an ACKNOWLEDGED frame
+    with ``fldQty=0`` books nothing because there is nothing to book."""
+    om, handler, _fills, _repo, _registry, _broker = wiring()
+    om.submit(make_order_request(client_tag="t-ack", quantity=75, price="100"))
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("B1", status="open", quantity=75, filled=0))
+
+    assert [e for e in logs if e["event"] == "order_feed_fill_not_booked"] == []
+    assert [e for e in logs if e["log_level"] == "error"] == []
+
+
+def test_a_rejection_is_not_reported_as_an_unbooked_fill(wiring):
+    """A REJECTED frame carries no filled quantity; it must stay an ordinary rejection."""
+    om, handler, _fills, repo, _registry, _broker = wiring()
+    om.submit(make_order_request(client_tag="t-rej", quantity=75, price="100"))
+
+    with capture_logs() as logs:
+        handler.handle_message(order_update("B1", status="rejected", quantity=75, filled=0))
+
+    assert repo.get_order_state("t-rej") == "REJECTED"
+    assert [e for e in logs if e["event"] == "order_feed_fill_not_booked"] == []

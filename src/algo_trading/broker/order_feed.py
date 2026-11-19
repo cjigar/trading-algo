@@ -464,7 +464,14 @@ class OrderFeedHandler:
         self._emit(event, replayed=replayed)
 
     def _emit(self, event: OrderEvent, *, replayed: bool) -> None:
-        is_fill = event.state is OrderState.FILLED and event.filled_quantity > 0
+        # ANY broker-reported filled quantity, not only state FILLED. Kotak reports a partial as
+        # ``ordSt="open"`` with ``fldQty < qty``, which maps to ACKNOWLEDGED, and a later
+        # ``cancelled`` frame carries the same ``fldQty`` while closing the row. ``handle_event``
+        # books only FILLED, so with the narrower predicate here those frames produced no trade,
+        # no position, no exit and NO LOG LINE OF ANY LEVEL -- the exposure was real and entirely
+        # invisible. Booking a partial incrementally is a separate problem (the completion frame
+        # must not double-book); making it LOUD is this one.
+        is_fill = event.filled_quantity > 0
         try:
             booked = self._on_event(event)
         except Exception:  # noqa: BLE001 - a consumer failure must not stop the feed
@@ -484,8 +491,11 @@ class OrderFeedHandler:
                 client_tag=event.client_tag,
                 broker_order_id=event.broker_order_id,
                 filled=event.filled_quantity,
+                state=event.state.value,
                 detail="the feed attributed this fill but it was NOT recorded locally, so no "
-                       "position exists for it and exits cannot arm. Reconcile by hand",
+                       "position exists for it and exits cannot arm. Reconcile by hand. A state "
+                       "other than FILLED here means a PARTIAL: that quantity is live at the "
+                       "broker with no stop and no target, and the local row does not show it",
             )
             return
         if replayed and is_fill:
