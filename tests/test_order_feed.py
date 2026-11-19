@@ -997,3 +997,49 @@ def test_a_rejection_is_not_reported_as_an_unbooked_fill(wiring):
 
     assert repo.get_order_state("t-rej") == "REJECTED"
     assert [e for e in logs if e["event"] == "order_feed_fill_not_booked"] == []
+
+
+# -- Critical 2: both mechanisms must agree about the same instant ---------------------
+
+
+def test_a_fill_one_second_before_the_submit_stamp_is_still_evidence(engine):
+    """The mirror of the submit window's clock-skew grace, at the OTHER site that compares a
+    broker stamp against ``submitted_at``.
+
+    ``_unattributed_fills_for`` opened its window at ``submitted_at.replace(microsecond=0)`` too,
+    so the same sub-second host-clock lead that dropped a live order from the scan also discarded
+    the fill that would have held the block. If only one of the two sites carries the grace they
+    disagree about the same instant — and the one that releases wins.
+    """
+    broker = _ReportingBroker(report=[])
+    orch = _orchestrator(engine, broker)
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+    submitted_at = datetime.now(UTC).replace(microsecond=100_000)
+    _arm_ambiguity_at(orch, submitted_at)
+
+    # The broker stamps the fill one second BEFORE our submit: our clock is ahead, not the
+    # broker's behind. The fill is genuinely ours.
+    handler.handle_message(
+        order_update("SKEWED", status="complete", quantity=75,
+                     at=int((submitted_at - timedelta(seconds=1)).timestamp() * 1e9))
+    )
+
+    assert orch.risk.unknown_submits, "a 1s clock lead discarded the fill holding the block"
+    assert orch.reconcile_unknown_submits() == {}
+
+
+def test_a_fill_from_hours_earlier_is_still_not_evidence(engine):
+    """The grace is bounded here too: it is seconds of clock skew, not an open-ended window.
+    A hand-placed fill from hours earlier must still fail to strand the record."""
+    broker = _ReportingBroker(report=[])
+    orch = _orchestrator(engine, broker)
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+    orch.orders.submit(make_order_request(client_tag="held-hrs", price="100"))
+    handler.handle_message(order_update("B1", status="complete", quantity=75, avg="100"))
+    handler.handle_message(order_update("HAND-OLD", status="complete", quantity=75))
+    assert orch._unattributed_fills
+
+    _arm_ambiguity_at(orch, datetime.now(UTC) + timedelta(hours=4))
+
+    assert orch.reconcile_unknown_submits() == {"NIFTY25JAN23000CE": "absent"}
+    assert orch.risk.unknown_submits == {}

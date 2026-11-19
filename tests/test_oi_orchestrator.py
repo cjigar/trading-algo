@@ -626,17 +626,21 @@ def test_every_refusal_is_a_distinct_actionable_event(scrip, engine):
 # -- Fix round 1: the live envelope, the real tag columns, and the time-window match --------
 
 
-def _ist_stamp(when_utc, *, minutes=0):
+def _ist_stamp(when_utc, *, minutes=0, seconds=0):
     """A naive-UTC instant as the broker's IST wall-clock string, shifted by ``minutes``.
 
     Derived from the record rather than hard-coded: a fixed IST string would land before or
     after the submit window depending on the hour the suite happens to run, silently inverting
     what these tests assert.
+
+    ``seconds`` shifts by clock-SKEW magnitudes rather than minutes: the broker's stamp has
+    one-second resolution, so a host clock running a second or two ahead of Kotak's is the
+    difference between "ours, still working" and "absent".
     """
     from datetime import timedelta
     from zoneinfo import ZoneInfo
 
-    moment = (when_utc + timedelta(minutes=minutes)).replace(tzinfo=UTC)
+    moment = (when_utc + timedelta(minutes=minutes, seconds=seconds)).replace(tzinfo=UTC)
     return moment.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d-%b-%Y %H:%M:%S")
 
 
@@ -1078,3 +1082,51 @@ def test_a_reconciled_fill_carries_the_brokers_timestamp_not_the_reconcile_time(
     assert len(trades) == 1
     assert trades[0].timestamp == filled_at.replace(microsecond=0)  # the broker's ordDtTm
     assert trades[0].timestamp.tzinfo is None                       # naive UTC at the boundary
+
+
+# -- Critical 2: the submit window tolerates CLOCK SKEW, not just stamp resolution ---------
+
+
+@pytest.mark.parametrize("skew_seconds", [-1, -2, -5])
+def test_a_host_clock_running_ahead_still_holds_the_block_on_a_live_order(
+    scrip, engine, skew_seconds
+):
+    """``submitted_at`` is the container host's clock; ``ordDtTm`` is Kotak's. The only tolerance
+    was ``replace(microsecond=0)``, derived from stamp RESOLUTION and never from clock SKEW.
+
+    Both sides truncate to the second, so with ``submitted_at`` at ``10:30:05.100`` just 400 ms
+    of host lead makes the broker stamp ``10:30:04`` — and ``10:30:04 < 10:30:05`` dropped a
+    genuinely live order from the scan, concluded "absent", and sent a SECOND live order.
+    """
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+    assert len(broker.attempts) == 1
+
+    # ordSt="open": the order is working at the broker throughout.
+    broker.report = [_live_row(qty=record.quantity, status="open",
+                               when=_ist_stamp(record.submitted_at, seconds=skew_seconds))]
+    orch.refresh_broker_account()
+
+    assert orch.risk.unknown_submits, f"{skew_seconds}s of clock lead released a LIVE order"
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1  # no second live order
+
+
+def test_an_order_stamped_beyond_the_skew_grace_still_releases_the_block(scrip, engine):
+    """The opposite direction, and the mistake this branch has already made once: the grace must
+    be BOUNDED. Trading a duplicate for a permanent stall is not a fix — someone else's order
+    from before the grace window is still proof of absence."""
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    broker.report = [_live_row(qty=record.quantity, status="open",
+                               when=_ist_stamp(record.submitted_at, seconds=-20))]
+    orch.refresh_broker_account()
+
+    assert orch.risk.unknown_submits == {}  # absence proven; the stale row is not claimed
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 2

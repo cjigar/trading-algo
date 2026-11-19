@@ -77,6 +77,22 @@ _UNATTRIBUTED_SETTLE_THROTTLE_SECONDS = 60.0
 # How many unattributable fills are kept as evidence per instrument. One is enough to hold a
 # block; the cap only stops a misbehaving feed from growing this without bound.
 _MAX_UNATTRIBUTED_PER_SYMBOL = 16
+# How far BEFORE our own ``submitted_at`` a broker stamp may fall and still be treated as
+# possibly-ours. This is CLOCK SKEW, not stamp resolution.
+#
+# ``submitted_at`` comes from the container host's clock; ``ordDtTm`` is Kotak's, at one-second
+# resolution. Nothing synchronises the two. Truncating to the second (the old and only tolerance)
+# covers resolution and NOTHING of skew: both sides truncate, so with ``submitted_at`` at
+# 10:30:05.100 a mere 400 ms of host lead makes the broker stamp 10:30:04, and 10:30:04 <
+# 10:30:05 dropped a LIVE order out of the scan, concluded "absent", and released the entry
+# block onto a second real order.
+#
+# Widening is monotonically safe in the direction that matters: every in-window match only ever
+# HOLDS (``scan.matches`` and ``scan.unreadable`` both return None), so more rows inside the
+# window can add holds and can never add a release. It must still be BOUNDED -- an unbounded
+# window would strand the register on any older lookalike, which is the opposite failure and one
+# this branch has already shipped once.
+_SUBMIT_WINDOW_CLOCK_SKEW_GRACE = timedelta(seconds=5)
 
 
 class LiveModeNotArmedError(RuntimeError):
@@ -955,8 +971,10 @@ class Orchestrator:
         unreadable = 0
         # Broker stamps have ONE-SECOND resolution while submitted_at carries microseconds, so
         # the window opens at the start of that second. Comparing them raw would refuse a row
-        # from the very second we submitted -- the likeliest row of all.
-        opened_at = record.submitted_at.replace(microsecond=0)
+        # from the very second we submitted -- the likeliest row of all. The grace on top of
+        # that is for CLOCK SKEW between the host and Kotak, which truncation does not cover at
+        # all; see _SUBMIT_WINDOW_CLOCK_SKEW_GRACE.
+        opened_at = (record.submitted_at - _SUBMIT_WINDOW_CLOCK_SKEW_GRACE).replace(microsecond=0)
         for raw in rows:
             identity = order_row_identity(raw)
             at = identity["at"]
@@ -1634,9 +1652,10 @@ class Orchestrator:
         this never books or releases anything, it only refuses to call a leg absent while a fill
         for it is in hand.
         """
-        # Broker stamps are coarser than submitted_at's microseconds, so the window opens at the
-        # start of that second -- the same convention _window_scan uses, and for the same reason.
-        opened_at = record.submitted_at.replace(microsecond=0)
+        # The same convention _window_scan uses, for the same reasons, and deliberately the SAME
+        # constant: if only one of the two sites carried the clock-skew grace they would disagree
+        # about the same instant, and the one that releases would win.
+        opened_at = (record.submitted_at - _SUBMIT_WINDOW_CLOCK_SKEW_GRACE).replace(microsecond=0)
         matches: list[UnattributedOrder] = []
         for report in self._unattributed_fills.get(record.trading_symbol.upper(), []):
             # A fill that PREDATES the submit cannot be evidence about it -- exactly as a broker
