@@ -240,32 +240,112 @@ that, so Task 9 should not assume reconcile-only.
 
 ---
 
-### Task 11: Assert option-chain coverage (silent incomplete data -> loud)
+### Task 11: Assert option-chain coverage on the FEED FALLBACK path
 
-**Added 2026-11-18 after Task 6's re-review, which called this "the single highest-value
-follow-up on this branch".** Gates live arming alongside Tasks 9 and 10.
+**Re-scoped 2026-11-19 after Tasks 8 and 12 shipped.** Still gates live arming alongside Tasks 9
+and 10.
 
-**The defect (pre-existing, verified):** `src/algo_trading/feed/option_chain.py:172-182`
-(`aggregate_oi`) sums over whatever `_quotes` happens to hold. A strike that never ticks
-contributes **0 OI** to the CE-vs-PE ratio the OI strategy trades on — with no log, no count
-check and no staleness. Nothing anywhere compares the expected chain-window size against the
-tokens that have actually ticked, so incomplete coverage is invisible to the running system.
+**What changed.** Task 11 was written when `aggregate_oi` summed accumulated websocket ticks for
+the strategy, so a strike that never ticked contributed **0 OI** to the CE-vs-PE ratio the entry
+decision is made from. Tasks 8 and 12 changed the premise: strategy evaluation now sources OI
+from the complete REST `option_chain` snapshot, and Task 8 re-asserts full two-sided band
+coverage on **every** read, falling back to the feed with `band_drift_fallbacks` and a throttled
+`chain_snapshot_band_drifted` warning when the band is short. The original defect is therefore
+**closed on the primary path**.
 
-**Why this gates live:** it is not merely an observability gap. A missing strike silently biases
-the aggregate the entry decision is made from, so the strategy can trade on a chain it believes
-is complete and is not. It is also what makes every remaining subscription-loss path SILENT
-rather than loud — including Task 6's accepted residual (a token the SDK rejects mid-reconnect
-stays unsubscribed until the next ATM drift).
+**Why the task survives.** It is *not* closed on the feed-fallback path, which is exactly where
+`aggregate_oi` still sums `_quotes` and where a never-ticking strike still contributes 0 OI
+silently. That fallback is reachable in ordinary operation — band drift past the `+2` margin, a
+failed or rate-limited refresh, a rejected chain spot. Shipping without this does not remove the
+hazard, it **relocates it into the degraded mode**, which is precisely when nobody is watching
+closely. It is also what still makes every remaining subscription-loss path silent, including
+Task 6's accepted residual (a token the SDK rejects mid-reconnect stays unsubscribed until the
+next ATM drift).
 
-**Interfaces:** a coverage check comparing the expected window size (per `chain_rewindowed`) with
-the count of distinct option tokens that have produced snapshots in the interval. Short coverage
-must be reported loudly and must be visible to the strategy path, not only to logs.
+**Files:**
+- Modify: `src/algo_trading/feed/option_chain.py` — the feed branch of `aggregate_oi` reports its
+  own coverage against the expected window.
+- Modify: `src/algo_trading/strategy/oi_selling.py` — the decision must see coverage, not just
+  the logs.
+- Test: `tests/test_chain_coverage.py`
 
-- [ ] **Step 1:** Write the failing test — an aggregate computed over a window where N strikes
-      never ticked is flagged as short-coverage rather than silently summing them as 0 OI.
-- [ ] **Step 2:** Run it. Expected: FAIL (the aggregate is returned as if complete).
-- [ ] **Step 3:** Implement. Decide, and record, whether short coverage should *block* an entry
-      or merely annotate the decision — blocking is safer but can stall a session on one dead
-      strike; annotating keeps trading but needs the operator to see it.
-- [ ] **Step 4:** Run it. Expected: PASS.
-- [ ] **Step 5:** Commit.
+**Interfaces:**
+- Consumes: Task 8's `aggregate_oi` source split (`rest` vs `feed`) and its band-coverage guards;
+  the expected window size per `chain_rewindowed`.
+- Produces: a coverage verdict on the feed-derived aggregate, reaching the strategy path.
+
+**Ruled decisions (do not re-open; the brief's original Step 3 left these open):**
+- Short coverage on the fallback path **BLOCKS new ENTRIES**.
+- It must **NEVER block EXITS**, square-off or the kill switch. Blocking an exit traps a live
+  position behind a data problem — strictly worse than the disease. Prove this by test.
+- Rationale for blocking rather than annotating: the primary path is now complete by
+  construction, so a fallback is already an exceptional state. Stalling entries through a
+  degraded window costs an opportunity; a wrong-side short costs money.
+
+**Guards consistent with this branch:**
+- A short-coverage verdict must be counted and logged with a distinct, actionable event name,
+  throttled like the Task 8 counters rather than emitted per cycle.
+- Coverage must be computed against the *expected* window, never against "whatever `_quotes`
+  happens to hold" — that assumption is the defect.
+- Do not silently treat a missing strike as 0. A genuine zero-OI strike is accepted and already
+  documented; an *absent* strike is not the same thing and must not be conflated with it.
+
+### Task 12: ATM from the chain's authoritative spot (the defect that makes everything else moot)
+
+**Why this task exists.** Found by live probe on Thu 2026-11-19 during market hours, not by the
+test suite. `make capture` ran 2.5 minutes against the live account and wrote **zero** rows to
+`option_chain_snapshots` and `index_spots`, with `feeds_attached=true` and **no errors**.
+
+Root cause: ATM is driven only by `_underlying_token` (`core/orchestrator.py:219`), which holds
+the **index cash** token (`nse_cm|26000`, `bse_cm|1`). Those tokens return
+`last_traded_price=0.0, close_price=0.0, last_trade_time=0` and never update. Verified dead
+across **all four** SDK paths: `subscribe_index`, `subscribe_scrips`, `subscribe_scrips_lite`,
+`snapshot(intent="index")`. It is not a wrong-intent bug and there is no fix on that path.
+
+So: no spot -> ATM never resolves -> option strikes are never subscribed -> no chain snapshots ->
+nothing persists. Every stage is legitimately quiet, so nothing errors. This is the tenth
+"reports healthy while delivering nothing" path, and it is upstream of Tasks 9, 10 and 11:
+until it is fixed the strategy has no data at all, so nothing downstream can be verified live.
+
+The option feed itself is **fine** — 176 ticks / 4 tokens / 40s, zero zeros, real OI and volume.
+Only the index cash input is dead.
+
+**The fix.** The `option_chain` response already carries an authoritative spot, in the same
+payload Task 8 fetches every cycle, so spot and OI become consistent by construction:
+
+    NIFTY  spot  = {"exSeg":"nse_cm","symbol":"Nifty 50","ltp":"25351.5500","prevClose":"25227.95"}
+    SENSEX spot  = {"exSeg":"bse_cm","symbol":"SENSEX","ltp":"82441.1700","prevClose":"82031.81"}
+    NIFTY  future= {"symbol":"NIFTY26NOVFUT","ltp":"25370.0000","prevClose":"10643360",...}
+
+Measured basis (future - spot): NIFTY +18.45, SENSEX +55.63 — both under half a strike step.
+
+**Files:**
+- Modify: `src/algo_trading/broker/kotak_client.py` — add `ChainSnapshot` (`rows`,
+  `spot_ltp`, `spot_prev_close`, `future_ltp`, `future_symbol`) and
+  `option_chain_snapshot(underlying, expiry=None, count=None) -> ChainSnapshot`. Keep
+  `option_chain()` as a thin wrapper returning `.rows` so Task 8's reviewed code is untouched.
+- Modify: `src/algo_trading/feed/option_chain.py` — `on_spot(ltp: Decimal)` sets ATM through the
+  EXISTING hysteresis, so drift behaviour and the Task 8 band-coverage guards are unchanged.
+- Modify: `src/algo_trading/core/orchestrator.py` — on each chain refresh feed `spot_ltp` to
+  `on_spot`, record `basis = future_ltp - spot_ltp` per underlying, register the future token so
+  its continuous ticks track ATM between refreshes as `fut_ltp - basis`, and write `index_spots`
+  from `spot_ltp`/`spot_prev_close`.
+- Test: `tests/test_chain_spot_atm.py`
+
+**Interfaces:**
+- Consumes: Task 8's `option_chain` REST path and `OptionChainManager`'s hysteresis + band guards.
+- Produces: `ChainSnapshot`, `OptionChainManager.on_spot`, per-underlying basis.
+
+**Non-negotiable guards (this branch's whole history is these):**
+- A spot that is absent, zero, non-numeric, NaN or Inf must **never** set ATM. ATM stays unset
+  and the condition is logged. An ATM of 0 would subscribe garbage strikes and aggregate 0 OI.
+- `future.prevClose` reads `10643360` for NIFTY — an OI-scale number, not a price. It is
+  untrusted, exactly like `oi.chg`. Day-change comes from `spot.prevClose` only.
+- Basis must be rejected if implausible (e.g. |basis| > one strike step), falling back to
+  spot-only ATM, so a bad future price cannot drag ATM.
+- Stop treating the index cash subscription as a price source; say so once at startup rather
+  than waiting silently for a tick that never comes.
+- The future feed is confirmed continuous: NIFTY 28 ticks/25s, SENSEX 45 ticks/25s, zero zeros
+  (25373.7, 82529.95). But SENSEX's FIRST message carried **no** `last_traded_price` attribute at
+  all, so the tick handler must tolerate a message with no price and skip it rather than read
+  `None` as a number.

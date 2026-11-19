@@ -177,3 +177,55 @@ docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml up -d --b
   access wider, add rate-limiting there first.
 - Postgres is not published; back up the `pgdata` volume if you care about history.
 - Keep `SITE_ADDRESS`, `BIND_ADDR`, and secrets **only** in the server `.env` (gitignored).
+
+## Operating a live session (read before setting `ALGO_MODE=live`)
+
+A redeploy after 15:30 IST is the right window: `run_algo` boots **idle** outside the trading
+window (`boot_idle`, "awaiting market_open"), reconciles broker state for the dashboard, and arms
+at 09:15. Square-off is a scheduled job, not a startup action, so a post-close deploy places
+nothing.
+
+### Pre-arm checks
+
+1. **Verify the container host's clock is NTP-synced, and record the offset.**
+   ```bash
+   timedatectl status     # expect: "System clock synchronized: yes"
+   chronyc tracking       # offset should be milliseconds
+   ```
+   The duplicate-order guard tolerates **5 s** of skew between this host and Kotak's stamps; the
+   cliff is measured at -6 s. Past it, a live order reads as *absent*, its local row is stamped
+   REJECTED, and a **second live order** is placed — and the log line does not distinguish that
+   from a true absence. If the box has ever been suspended/resumed, or has no time service, fix
+   that **before** arming.
+2. **Do not arm on an account you are also trading by hand.** `square_off_all` treats the broker
+   as the source of truth and flattens *every* position it finds, with no algo-ownership filter.
+   It will square off your manual legs at `ALGO_SQUAREOFF_TIME`.
+3. **Do not restart the container while a position is open.** State is not rehydrated: a position
+   carried across a restart has **no stop, no target and no trailing stop**, and the entry block
+   and unattributed-fill evidence are in-process only.
+
+### What to watch, in priority order
+
+1. **`order_feed_fill_not_booked` — the most important line, read as a pair.** If a
+   `fill_recorded` with the same `client_tag` follows within seconds, it was an intermediate
+   tranche and nothing is wrong (a 75-qty order filling in three pieces emits two of these). If no
+   `fill_recorded` follows **and** the order goes CANCELLED/REJECTED while `filled` was non-zero,
+   **there is live exposure with no stop** — flatten it by hand at the broker. A partial fill is
+   deliberately *loud but unmanaged*: the operator is the fill accounting. Known false positive to
+   discount: `state=CANCELLED` carrying a quantity you already saw booked.
+2. **`unknown_submit_absent_at_broker`** — the only line meaning "we concluded our order does not
+   exist", and it releases the entry block onto a second real order. Check the broker's order book
+   by hand for that strike before letting the next entry go. Good companions:
+   `unknown_submit_live_at_broker` (block correctly held) and
+   `unknown_submit_fill_unattributed_in_flight` (held on a fill in hand). Also
+   `unattributed_fill_evidence_evicted` means one instrument has had 16+ unattributable fills —
+   abnormal in itself; reconcile that strike by hand.
+3. **The chain spot's age** — it is now the system's **only** ATM input. Past 60 s the ticker dims
+   and shows "stale"; past 90 s the futures basis is refused too (`future_atm_basis_stale`). Read
+   `chain_health` from `/api/state` (there is no UI panel yet) for `spot_age_s` and
+   `refresh_failures`. `option_chain_refresh_failing_using_feed` now names a specific `reason`:
+   `expiry_unknown` is our resolver, `expiry_mismatch` is the broker's payload, `band_incomplete`
+   with `missing_ce`/`missing_pe` is degraded-but-working, `no_atm` is an ordinary cold start.
+
+Entries stalling with `coverage_blocks` climbing but **no** `refresh_failures` /
+`band_drift_fallbacks` means the band is genuinely thin, not broken.
