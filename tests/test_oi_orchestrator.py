@@ -184,12 +184,12 @@ class _ChainNeo:
 
 def _rest_resp(ce_oi, pe_oi):
     def row(k, ot, oi):
-        return {"inst": {"neoSymbol": f"nse_fo|{k}", "optType": ot, "strkPrc": str(k),
+        return {"inst": {"neoSymbol": f"nse_fo|{k}{ot}", "optType": ot, "strkPrc": str(k),
                          "exp": "2099-01-30"},
                 "quote": {"ltp": "100.0000", "vol": "10"},
                 "oi": {"cur": str(oi), "prev": "1"}}
     ks = range(22800, 23350, 50)
-    return {"call": [row(k, "CE", ce_oi) for k in ks], "put": [row(k + 1, "PE", pe_oi) for k in ks],
+    return {"call": [row(k, "CE", ce_oi) for k in ks], "put": [row(k, "PE", pe_oi) for k in ks],
             "common_data": {}, "future": {}, "future_contracts": [], "spot": {}}
 
 
@@ -281,3 +281,26 @@ def test_success_resets_consecutive_failures(scrip, engine):
     neo.resp = _rest_resp(1000, 5000)
     orch.refresh_chain_snapshots()
     assert orch.chain_refresh_failures[Underlying.NIFTY] == 0
+
+
+def test_signal_provenance_rest_vs_feed(scrip, engine):
+    from structlog.testing import capture_logs
+    orch = _build_neo(scrip, engine, _ChainNeo(_rest_resp(1000, 5000)))
+    _feed_chain(orch, ce_oi=5000, pe_oi=1000)
+    with capture_logs() as logs:
+        orch.evaluate_oi(now=FRIDAY)
+    sig = [e for e in logs if e["event"] == "oi_signal"]
+    assert sig and sig[0]["oi_source"] == "rest"
+    orch2 = _build_neo(scrip, engine, _ChainNeo({"call": [], "put": []}))
+    _feed_chain(orch2, ce_oi=5000, pe_oi=1000)
+    with capture_logs() as logs:
+        orch2.evaluate_oi(now=FRIDAY)
+    assert [e for e in logs if e["event"] == "oi_signal"][0]["oi_source"] == "feed"
+
+
+def test_chain_health_exposes_both_counters(scrip, engine):
+    orch = _build_neo(scrip, engine, _ChainNeo({"call": [], "put": []}))
+    orch.refresh_chain_snapshots()
+    h = orch.chain_health()
+    assert h["NIFTY"] == {"oi_source": "feed", "refresh_failures": 1, "refresh_failures_total": 1,
+                          "band_drift_fallbacks": 0}

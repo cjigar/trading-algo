@@ -131,6 +131,15 @@ def _classify_exception(exc: Exception, *, retryable: bool) -> BrokerError | Non
 _WRITE_METHODS = frozenset({"place_order", "modify_order", "cancel_order"})
 
 
+# Reads that must NOT be re-sent after a rate-limit rejection: the retries land inside the penalty
+# window, cannot succeed and only prolong it. They degrade to the caller's fallback instead.
+_NO_RETRY_ON_RATE_LIMIT = frozenset({"option_chain"})
+
+
+def _looks_rate_limited(exc: BaseException) -> bool:
+    return _is_rate_limited(exc) or "too many request" in str(exc).lower()
+
+
 def _should_retry(exc: BaseException) -> bool:
     """Retry transient BrokerErrors only. Re-authenticating and rejections are not fixed by
     re-sending the same request."""
@@ -427,6 +436,8 @@ class KotakClient:
             raise  # terminal rejection: do not retry
         except Exception as exc:  # noqa: BLE001 - normalize SDK errors
             retryable = read_only or _is_rate_limited(exc)
+            if method in _NO_RETRY_ON_RATE_LIMIT and _looks_rate_limited(exc):
+                retryable = False
             typed = _classify_exception(exc, retryable=retryable)
             if typed is not None:
                 raise typed from exc
@@ -550,9 +561,9 @@ def _parse_chain_row(row: Any) -> dict | None:
     vol = _positive_decimal(quote.get("vol"))
     prev = _positive_decimal(oi.get("prev"))
     try:
-        expiry: date | None = date.fromisoformat(str(inst.get("exp")))
+        expiry = date.fromisoformat(str(inst.get("exp")))
     except ValueError:
-        expiry = None
+        return None  # an unreadable expiry must never read as "the expiry matches"
     return {
         "strike": strike, "option_type": opt, "instrument_token": token,
         "oi": int(cur_oi), "ltp": ltp, "volume": int(vol) if vol is not None else None,

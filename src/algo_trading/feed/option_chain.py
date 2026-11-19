@@ -64,7 +64,9 @@ class OptionChainManager:
         self._vwap: dict[str, TickVWAP] = {}
         self._last_volume: dict[str, int] = {}
         # Latest complete REST chain (NeoAPI.option_chain): (monotonic time, [(strike, type, oi)]).
-        self._rest: tuple[float, list[tuple[Decimal, OptionType, int]]] | None = None
+        self._rest: tuple[float, dict[tuple[Decimal, OptionType], int]] | None = None
+        self.band_drift_fallbacks = 0  # REST snapshots refused because the live band left them
+        self._drift_consecutive = 0
         self._rest_max_age = 3.0 * max(1, settings.chain_eval_seconds)
 
     # -- Index spot -> ATM window ------------------------------------------------------
@@ -173,54 +175,81 @@ class OptionChainManager:
     def chain_state(self) -> list[ChainQuote]:
         return list(self._quotes.values())
 
+    def _band_strikes(self) -> list[Decimal]:
+        if self._atm is None:
+            return []
+        return [self._atm + k * self._step for k in range(-self._oi_band, self._oi_band + 1)]
+
+    def _covers_band(self, oi: dict[tuple[Decimal, OptionType], int]) -> bool:
+        """Every strike in the CURRENT band is present on both sides."""
+        strikes = self._band_strikes()
+        return bool(strikes) and all(
+            (k, t) in oi for k in strikes for t in (OptionType.CE, OptionType.PE)
+        )
+
     def apply_chain_snapshot(self, rows: list[dict]) -> bool:
         """Adopt a REST ``option_chain`` snapshot as the OI source for strategy evaluation.
 
-        Accepted only when it is complete enough to trust: the right expiry and at least one CE and
-        one PE inside the strategy band. Anything else is rejected (logged) and the feed-derived
-        chain keeps driving -- a partial REST chain must never replace a fuller feed one. Returns
-        whether the snapshot was adopted.
+        Accepted only when it is the expected expiry (an unknown expected expiry, or rows without
+        one, are REJECTED, not skipped) and covers every strike of the strategy band on both sides.
+        Anything else is rejected (logged) and the feed-derived chain keeps driving -- a partial
+        REST chain must never replace a fuller feed one. Returns whether it was adopted.
         """
         if self._atm is None:
             return False
         want = self._resolver.current_week_expiry(self._underlying)
-        usable = [
-            (r["strike"], OptionType(r["option_type"]), int(r["oi"])) for r in rows
-            if r.get("oi") and (want is None or r.get("expiry") in (None, want))
-        ]
-        band = self._oi_band * self._step
-        in_band = [u for u in usable if abs(u[0] - self._atm) <= band]
-        sides = {u[1] for u in in_band}
-        if not rows or sides != {OptionType.CE, OptionType.PE}:
+        usable = {
+            (r["strike"], OptionType(r["option_type"])): int(r["oi"]) for r in rows
+            if r.get("oi") and want is not None and r.get("expiry") == want
+        }
+        expiry_mismatch = sum(1 for r in rows if want is None or r.get("expiry") != want)
+        if not rows or not self._covers_band(usable):
             log.warning("option_chain_snapshot_rejected", underlying=self._underlying.value,
-                        rows=len(rows), usable=len(usable), in_band=len(in_band),
-                        expiry_mismatch=len(rows) - len(usable), expected_expiry=str(want))
+                        rows=len(rows), usable=len(usable), expiry_mismatch=expiry_mismatch,
+                        expected_expiry=str(want), atm=str(self._atm))
             return False
         self._rest = (time.monotonic(), usable)
+        self._drift_consecutive = 0
         return True
+
+    def _rest_state(self) -> str:
+        """``fresh`` (usable now), ``stale``, ``drifted`` (live band no longer covered) or ``none``."""
+        if self._rest is None:
+            return "none"
+        if time.monotonic() - self._rest[0] > self._rest_max_age:
+            return "stale"
+        return "fresh" if self._covers_band(self._rest[1]) else "drifted"
 
     @property
     def oi_source(self) -> str:
-        """``rest`` while a fresh REST snapshot drives the aggregate, else ``feed``."""
-        if self._rest is not None and time.monotonic() - self._rest[0] <= self._rest_max_age:
-            return "rest"
-        return "feed"
+        """``rest`` only while a fresh snapshot covers the live band, else ``feed``."""
+        return "rest" if self._rest_state() == "fresh" else "feed"
 
     def aggregate_oi(self) -> tuple[int, int]:
         """(total CE OI, total PE OI) across the strategy's ATM ±strike_window band. The capture
         window may be wider (for the chain view); OI aggregation stays on the central band.
 
-        Prefers the latest fresh REST chain (complete and internally consistent); otherwise falls
-        back to the per-strike feed quotes (a strike that never ticked counts as 0 -- Task 11)."""
-        band = self._oi_band * self._step
-        if self.oi_source == "rest" and self._rest is not None and self._atm is not None:
-            hits = [(t, oi) for (k, t, oi) in self._rest[1] if abs(k - self._atm) <= band]
+        Uses the latest REST chain only while it is fresh AND still covers every strike of the live
+        band on both sides (re-asserted on every read: ATM moves after adoption). Otherwise falls
+        back to the per-strike feed quotes (a never-ticked strike counts as 0 -- Task 11)."""
+        state = self._rest_state()
+        if state == "fresh" and self._rest is not None:
+            band = self._oi_band * self._step
+            hits = [(t, oi) for (k, t), oi in self._rest[1].items() if abs(k - self._atm) <= band]
             return (sum(oi for t, oi in hits if t is OptionType.CE),
                     sum(oi for t, oi in hits if t is OptionType.PE))
-        if self._rest is not None:
+        if state == "drifted":
+            self.band_drift_fallbacks += 1
+            self._drift_consecutive += 1
+            n = self._drift_consecutive
+            if n == 1 or n % 10 == 0:  # visible, not per-evaluation noise
+                log.warning("chain_snapshot_band_drifted", underlying=self._underlying.value,
+                            atm=str(self._atm), consecutive=n, total=self.band_drift_fallbacks)
+        elif state == "stale":
             log.warning("option_chain_snapshot_stale", underlying=self._underlying.value,
-                        age_s=round(time.monotonic() - self._rest[0], 1))
+                        age_s=round(time.monotonic() - self._rest[0], 1))  # type: ignore[index]
             self._rest = None  # announce once; the feed drives until the next good snapshot
+        band = self._oi_band * self._step
         in_band = [
             q for q in self._quotes.values()
             if self._atm is not None and abs(q.instrument.strike - self._atm) <= band

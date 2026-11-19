@@ -680,7 +680,9 @@ class Orchestrator:
         if chain is None:
             return
         try:
-            rows = client.option_chain(u, count=self._settings.strike_window)
+            # +2 strikes of margin each side: count is strikes either side of ATM (count=10 -> 21 rows), and
+            # ATM keeps moving between refreshes; the manager re-asserts band coverage on every read.
+            rows = client.option_chain(u, count=self._settings.strike_window + 2)
             ok = chain.apply_chain_snapshot(rows)
             reason = "snapshot rejected"
         except Exception as exc:  # noqa: BLE001 - degrade to the feed-derived chain
@@ -695,6 +697,21 @@ class Orchestrator:
         if n == 1 or n % 10 == 0:
             log.warning("option_chain_refresh_failing_using_feed", underlying=u.value,
                         consecutive_failures=n, reason=reason)
+
+    def chain_health(self) -> dict[str, dict[str, Any]]:
+        """Per traded underlying: where the strategy's OI currently comes from and how often the
+        REST chain has failed to refresh or drifted off the live band."""
+        out: dict[str, dict[str, Any]] = {}
+        for u, chain in self._oi_chains.items():
+            if u not in self._oi_strategies:
+                continue
+            out[u.value] = {
+                "oi_source": chain.oi_source,
+                "refresh_failures": self.chain_refresh_failures.get(u, 0),
+                "refresh_failures_total": self.chain_refresh_failures_total.get(u, 0),
+                "band_drift_fallbacks": chain.band_drift_fallbacks,
+            }
+        return out
 
     def evaluate_oi(self, now: Any = None) -> None:
         """Run each underlying's OI strategy once (called on a timer). No-op outside OI mode /

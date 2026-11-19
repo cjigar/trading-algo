@@ -135,12 +135,38 @@ def test_error_payload_raises():
         c.option_chain(Underlying.NIFTY)
 
 
+def test_unparseable_expiry_drops_the_row(logs):
+    r = _row()
+    r["inst"]["exp"] = "23-Nov-2026"
+    c, _ = _client(_resp(call=[r, _row(strike="24800", token="7", exp="")]))
+    assert c.option_chain(Underlying.NIFTY) == []
+    assert any(e["event"] == "option_chain_rows_unreadable" for e in logs)
+
+
+def test_rate_limit_payload_is_not_retried():
+    c, neo = _client({"Error": "too many request received"})
+    with pytest.raises(BrokerError):
+        c.option_chain(Underlying.NIFTY)
+    assert len(neo.calls) == 1
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("too many request received"),
+                                 RuntimeError("Too Many Requests")])
+def test_rate_limited_exception_degrades_on_first_attempt(exc, monkeypatch):
+    monkeypatch.setattr(KotakClient._call.retry, "sleep", lambda _s: None)
+    c, neo = _client(exc=exc)
+    with pytest.raises(BrokerError) as ei:
+        c.option_chain(Underlying.NIFTY)
+    assert len(neo.calls) == 1  # a burst of 3 inside the penalty window only prolongs it
+    assert ei.value.retryable is False
+
+
 def test_sdk_exception_goes_through_call_and_retries(monkeypatch):
     monkeypatch.setattr(KotakClient._call.retry, "sleep", lambda _s: None)
     c, neo = _client(exc=RuntimeError("boom"))
     with pytest.raises(BrokerError):
         c.option_chain(Underlying.NIFTY)
-    assert len(neo.calls) == 3  # a READ: retried
+    assert len(neo.calls) == 3  # a READ: other transient failures are still retried
 
 
 # -- OptionChainManager ---------------------------------------------------------------
@@ -231,3 +257,82 @@ def test_stale_snapshot_falls_back_to_feed(monkeypatch):
     m.apply_chain_snapshot(_full())
     t[0] += 3 * 30 + 1
     assert m.aggregate_oi() == (21, 21) and m.oi_source == "feed"
+
+
+# -- Fix round 2 ----------------------------------------------------------------------
+
+
+def _wide(exp=date(2099, 1, 30), lo=22900, hi=23200, pe_heavy_below=None):
+    """Both sides at every strike lo..hi (step 50); PE pile at 23000 if asked."""
+    rows = []
+    for k in range(lo, hi + 1, 50):
+        rows.append(_snap(str(k), "CE", 10, exp))
+        rows.append(_snap(str(k), "PE", 1000 if k == pe_heavy_below else 10, exp))
+    return rows
+
+
+def _move_atm(m, spot):
+    from algo_trading.domain.models import Tick
+    m.on_index_tick(Tick(instrument_token="I", exchange_segment=ExchangeSegment.NSE_CM,
+                         ltp=Decimal(spot), timestamp=datetime(2025, 1, 15, tzinfo=UTC), is_index=True))
+
+
+def _ticks_feed(m, ce, pe):
+    from algo_trading.domain.models import Tick
+    for k in range(22900, 23250, 50):
+        for ot, oi in (("CE", ce), ("PE", pe)):
+            m.on_option_tick(Tick(instrument_token=f"{k}{ot}", exchange_segment=ExchangeSegment.NSE_FO,
+                                  ltp=Decimal("5"), timestamp=datetime(2025, 1, 15, tzinfo=UTC), oi=oi))
+
+
+def test_drifted_atm_with_zero_margin_snapshot_never_reaches_aggregate(logs):
+    """Measured side inversion: a band-exact snapshot, ATM drifts a strike, REST must not be used."""
+    m = _mgr()  # ATM 23050, band +-1
+    _ticks_feed(m, ce=7, pe=7)
+    exact = _wide(lo=23000, hi=23100, pe_heavy_below=23000)  # PE pile on the strike that will drop out
+    assert m.apply_chain_snapshot(exact) is True
+    assert m.aggregate_oi() == (30, 1020)
+    _move_atm(m, "23090")
+    assert m.atm == Decimal("23100")
+    ce, pe = m.aggregate_oi()
+    assert (ce, pe) == (14, 14)  # the feed's own view (2 ticked strikes in band), not a REST subset
+    assert m.oi_source == "feed"
+    assert m.band_drift_fallbacks == 1
+    assert any(e["event"] == "chain_snapshot_band_drifted" for e in logs)
+
+
+def test_margin_snapshot_survives_ordinary_drift():
+    m = _mgr()
+    _ticks_feed(m, ce=7, pe=7)
+    assert m.apply_chain_snapshot(_wide(lo=22900, hi=23200, pe_heavy_below=23000)) is True
+    _move_atm(m, "23090")  # ATM 23100: band 23050..23150, all inside 22900..23200
+    assert m.oi_source == "rest"
+    assert m.aggregate_oi() == (30, 30)
+    assert m.band_drift_fallbacks == 0
+
+
+def test_drift_fallback_warning_is_throttled_but_counted(logs):
+    m = _mgr()
+    m.apply_chain_snapshot(_wide(lo=23000, hi=23100))
+    _move_atm(m, "23090")
+    for _ in range(12):
+        m.aggregate_oi()
+    assert m.band_drift_fallbacks == 12
+    drift = [e for e in logs if e["event"] == "chain_snapshot_band_drifted"]
+    assert [e["consecutive"] for e in drift] == [1, 10]
+
+
+def test_snapshot_with_a_hole_inside_band_is_rejected(logs):
+    m = _mgr()
+    rows = [r for r in _wide(lo=23000, hi=23100) if not (r["strike"] == 23100 and r["option_type"] == "PE")]
+    assert m.apply_chain_snapshot(rows) is False
+
+
+def test_snapshot_without_expiry_or_unknown_expected_expiry_rejected(logs):
+    m = _mgr()
+    assert m.apply_chain_snapshot([{**r, "expiry": None} for r in _wide(lo=23000, hi=23100)]) is False
+    rej = [e for e in logs if e["event"] == "option_chain_snapshot_rejected"]
+    assert rej[-1]["expiry_mismatch"] == 6  # never 0 when the expiry was the reason
+    m._resolver.current_week_expiry = lambda *_a, **_k: None
+    assert m.apply_chain_snapshot(_wide(lo=23000, hi=23100)) is False
+    assert logs[-1]["event"] == "option_chain_snapshot_rejected"

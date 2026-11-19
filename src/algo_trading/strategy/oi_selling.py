@@ -56,6 +56,7 @@ class OiSellingStrategy:
         if atm is None:
             return []
         ce_oi, pe_oi = self._chain.aggregate_oi()
+        oi_source = self._chain.oi_source  # REST chain or the feed's (possibly biased) sums
         if ce_oi == pe_oi:
             return []  # no dominant side
 
@@ -76,11 +77,11 @@ class OiSellingStrategy:
             timestamp=now,
             target_strike=target_strike,
             reason=(
-                f"OI sell: CE_OI={ce_oi} PE_OI={pe_oi} -> short {option_type.value} "
+                f"OI sell[{oi_source}]: CE_OI={ce_oi} PE_OI={pe_oi} -> short {option_type.value} "
                 f"@{target_strike} (ATM {atm} {'+' if option_type is OptionType.CE else '-'}"
                 f"{self._settings.otm_strikes} strikes)"
             ),
         )
         log.info("oi_signal", side=option_type.value, strike=str(target_strike),
-                 ce_oi=ce_oi, pe_oi=pe_oi)
+                 ce_oi=ce_oi, pe_oi=pe_oi, oi_source=oi_source)
         return [signal]
