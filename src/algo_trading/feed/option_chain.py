@@ -233,7 +233,7 @@ class OptionChainManager:
         band on both sides (re-asserted on every read: ATM moves after adoption). Otherwise falls
         back to the per-strike feed quotes (a never-ticked strike counts as 0 -- Task 11)."""
         state = self._rest_state()
-        if state == "fresh" and self._rest is not None:
+        if state == "fresh" and self._rest is not None and self._atm is not None:
             band = self._oi_band * self._step
             hits = [(t, oi) for (k, t), oi in self._rest[1].items() if abs(k - self._atm) <= band]
             return (sum(oi for t, oi in hits if t is OptionType.CE),
@@ -247,7 +247,7 @@ class OptionChainManager:
                             atm=str(self._atm), consecutive=n, total=self.band_drift_fallbacks)
         elif state == "stale":
             log.warning("option_chain_snapshot_stale", underlying=self._underlying.value,
-                        age_s=round(time.monotonic() - self._rest[0], 1))  # type: ignore[index]
+                        age_s=round(time.monotonic() - self._rest[0], 1))
             self._rest = None  # announce once; the feed drives until the next good snapshot
         band = self._oi_band * self._step
         in_band = [
