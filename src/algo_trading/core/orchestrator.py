@@ -1639,6 +1639,16 @@ class Orchestrator:
         ``start_session()`` on any boot inside the trading window, before ``attach_live_feeds()``,
         so a mid-session restart repopulates this before the feed can deliver anything.
         """
+        # CLEARED first, not merely added to. start_session() is re-armed by run_algo's
+        # _on_market_open every trading morning in a process the code itself says "runs for
+        # weeks", so without this "traded today" silently became "ever in this deployment": from
+        # day 2 onward every instrument the algo had ever traded made the user's own hand-placed
+        # fills on it incidents. That is exactly the basis the noise trade was accepted on --
+        # "bounded to the handful of instruments we actually traded today" -- and it also made
+        # traded_instruments_loaded misreport the day's count. The day's real rows are re-read
+        # immediately below, so nothing today is lost.
+        self._traded_today_symbols.clear()
+        self._traded_today_tokens.clear()
         try:
             rows = self._repo.orders_for_day()
         except Exception:  # noqa: BLE001 - a read failure must not stop the session starting

@@ -1189,3 +1189,69 @@ def test_one_fill_delivered_to_two_threads_books_exactly_one_trade(engine):
     assert len(repo.trades_for_day()) == 1, "one broker fill of 75 booked more than once"
     pos = tracker.position_for(SYMBOL)
     assert pos is not None and pos.quantity == 75, f"exposure double-counted: {pos}"
+
+
+# -- Important 4: "traded today" must mean today, not "ever in this deployment" --------
+
+
+def test_yesterdays_traded_instruments_do_not_survive_a_new_session(engine):
+    """``_load_traded_instruments`` only ADDED, and ``start_session`` clears
+    ``_fill_in_flight_logged`` and ``_unattributed_fills`` but not these two.
+
+    ``run_algo``'s ``_on_market_open`` re-arms ``start_session()`` every trading morning in a
+    process the code itself says "runs for weeks", so from day 2 onward every instrument the algo
+    had EVER traded in this deployment made the user's own hand-placed fills on it incidents.
+    That breaks the explicit basis the noise trade was accepted on -- "bounded to the handful of
+    instruments we actually traded today" -- and partially reopens the earlier noise fix.
+    """
+    broker = _ReportingBroker()
+    orch = _orchestrator(engine, broker)
+    orch._traded_today_symbols.add("YESTERDAY25JAN100CE")
+    orch._traded_today_tokens.add("424242")
+
+    orch.start_session()
+
+    assert "YESTERDAY25JAN100CE" not in orch._traded_today_symbols
+    assert "424242" not in orch._traded_today_tokens
+
+    handler = _feed_handler(orch, held_ttl_seconds=0.0)
+    with capture_logs() as logs:
+        handler.handle_message(
+            order_update("HAND-Y", status="complete", quantity=75,
+                         symbol="YESTERDAY25JAN100CE", token="424242")
+        )
+
+    assert [e for e in logs if e["log_level"] == "error"] == [], (
+        "a hand-placed fill on an instrument traded on an EARLIER day was reported as an "
+        "incident; relevance has drifted to 'ever in this deployment'"
+    )
+    assert "order_feed_untracked_fill" in {e["event"] for e in logs}
+
+
+def test_the_days_instrument_count_is_not_cumulative(engine):
+    """``traded_instruments_loaded`` is the counter the operator reads the day's scope from, so
+    it must not carry yesterday's instruments into today's number."""
+    broker = _ReportingBroker()
+    orch = _orchestrator(engine, broker)
+    orch._traded_today_symbols.update({f"STALE{i}CE" for i in range(7)})
+
+    with capture_logs() as logs:
+        orch.start_session()
+
+    [loaded] = [e for e in logs if e["event"] == "traded_instruments_loaded"]
+    assert loaded["instruments"] == 0, f"the count still includes stale instruments: {loaded}"
+
+
+def test_todays_own_instruments_are_still_loaded_after_the_clear(engine):
+    """The clear must not defeat the mechanism: the day's real order rows are re-read after it."""
+    first = Repository(engine)
+    OrderManager(_AckOnlyBroker(), first, get_settings(), tags=OrderTagRegistry()).submit(
+        make_order_request(client_tag="today-leg", price="100")
+    )
+
+    orch = _orchestrator(engine, _ReportingBroker())
+    orch._traded_today_symbols.add("YESTERDAY25JAN100CE")
+    orch.start_session()
+
+    assert SYMBOL.upper() in orch._traded_today_symbols
+    assert "YESTERDAY25JAN100CE" not in orch._traded_today_symbols
