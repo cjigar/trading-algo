@@ -26,6 +26,15 @@ healthy new run and spawn a third. Errors are logged. Recovery is driven by stal
 from the trading loop (``Orchestrator.recover_stale_feed``), which is generation-agnostic and
 rate-limited.
 
+**The order feed is a SECOND, independent socket.** v3 replaced the callback order feed with
+``create_order_feed()``, an async client with the same shape as the quote socket, so it runs on
+its own ``SFeedThread`` run: an order-feed outage must not cost the candles and the chain, nor
+the reverse. Its silence cannot be measured (no orders means no frames, so there is no
+heartbeat), so health is "is there a run at all" — ``is_order_feed_running()`` — and recovery is
+``ensure_order_feed()``, called from the trading loop. Every way that run can die reports through
+``_on_order_feed_error`` at ERROR level, because fills are then invisible until the next
+reconcile and ``ExitManager`` cannot arm.
+
 **Off-hours the feed is left dead.** The broker drops idle sockets after hours; chasing them
 costs a feed session per attempt and buys nothing, since no trading happens and each day starts
 fresh from the pre-market re-login. ``reconnect()`` and ``is_stale()`` are both gated on the feed
@@ -42,7 +51,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from algo_trading.broker.market_data import FeedHandler
-from algo_trading.broker.order_feed import OrderFeedHandler
+from algo_trading.broker.order_feed import (
+    OrderFeedHandler,
+    OrderTagRegistry,
+    UnattributedOrder,
+)
 from algo_trading.broker.sfeed_thread import SFeedThread
 from algo_trading.config.settings import Settings
 from algo_trading.core.scheduler import in_feed_window
@@ -53,7 +66,10 @@ from algo_trading.observability.logging import get_logger
 log = get_logger("broker.live_feed")
 
 TickCallback = Callable[[Tick], None]
-OrderEventCallback = Callable[[OrderEvent], None]
+# Returns whether a fill was RECORDED, when the consumer can say (Orchestrator.publish_order_event
+# does). The order feed reports an attributed fill that booked nothing as an incident, so this
+# must not be typed as discarding the answer.
+OrderEventCallback = Callable[[OrderEvent], Any]
 
 # Subscribe intents (see SFeedThread._INTENTS). Options go through "scrips", never "scrips_lite":
 # the lite model carries 13 fields and NO open_interest, and the OI-selling strategy trades on
@@ -80,17 +96,34 @@ class LiveFeedCoordinator:
         on_order_event: OrderEventCallback,
         *,
         feed_window: Callable[[], bool] | None = None,
+        order_tags: OrderTagRegistry | None = None,
+        on_unattributed_order: Callable[[UnattributedOrder], None] | None = None,
     ) -> None:
         self._settings = settings
         self._neo = neo_client
         self._feed = FeedHandler(settings, on_tick=on_tick)
-        self._order_feed = OrderFeedHandler(on_event=on_order_event)
-        self._order_feed.bind(neo_client)
+        # The order feed is its OWN socket on v3 (``create_order_feed``), not a flag on the
+        # quote socket, so it gets its own bridge run: an order-feed outage must not take the
+        # candles and the chain down with it, and vice versa.
+        self._order_feed = OrderFeedHandler(
+            on_event=on_order_event,
+            registry=order_tags,
+            on_unattributed=on_unattributed_order,
+        )
         self._bridge = SFeedThread(
             ws_factory=self._create_websocket,
             on_message=self._dispatch,
             on_error=self._on_error,
         )
+        self._order_bridge = SFeedThread(
+            ws_factory=self._create_order_websocket,
+            on_message=self._order_feed.handle_message,
+            on_error=self._on_order_feed_error,
+        )
+        # Monotonic time of the last order-feed start attempt, so a broker that refuses the
+        # socket is retried on the quote feed's recovery cadence instead of once per loop tick.
+        self._order_feed_started_at: float | None = None
+        self._order_feed_retry_seconds = float(settings.feed_recover_cooldown_seconds)
         # Injected so tests can drive the gate without freezing the clock (freezing it stops the
         # bridge's event loop, which measures its timers against time.monotonic).
         self._feed_window_open: Callable[[], bool] = feed_window or self._in_feed_window_now
@@ -113,16 +146,17 @@ class LiveFeedCoordinator:
         subscribed = self._register_index_tokens()
         self._start_bridge()
         self._apply_subscriptions()
-        self._subscribe_order_feed()
+        self._start_order_feed()
         self._feed.mark_started()
         log.info("live_feed_started", tokens=len(self._subs),
                  underlyings=[u.value for u in subscribed])
         return subscribed
 
     def stop(self) -> None:
-        """Shut the feed down. The entrypoints rely on the bridge thread being a daemon at
+        """Shut both feeds down. The entrypoints rely on the bridge threads being daemons at
         process exit; this exists for a deliberate shutdown (and for tests)."""
         self._bridge.stop()
+        self._order_bridge.stop()
 
     def subscribe_option(self, instrument_token: str, exchange_segment: ExchangeSegment) -> None:
         """Subscribe an instrument's quotes (called when a position opens or a chain widens).
@@ -175,7 +209,9 @@ class LiveFeedCoordinator:
         self._bridge.stop()
         self._start_bridge()
         self._apply_subscriptions()
-        self._subscribe_order_feed()
+        # Starts the order feed only if ITS run died; this caller is already rate-limited by
+        # Orchestrator.recover_stale_feed, so it does not wait out ensure_order_feed's cooldown.
+        self._start_order_feed()
         # The tick heartbeat is deliberately NOT reset: it is the input to the run loop's
         # escalation to a full re-login, which must keep counting across our own reconnects.
         log.warning("feed_reconnected", tokens=len(self._subs))
@@ -188,6 +224,15 @@ class LiveFeedCoordinator:
         unauthenticated session, a refused connect) is reported through ``on_error`` and ends the
         run. Reconnecting a socket that merely dropped is the SDK's job, not ours."""
         return self._neo.create_websocket()
+
+    def _create_order_websocket(self) -> Any:
+        """Build the ORDER feed socket. Called on the order bridge's thread, once per run.
+
+        ``OrderFeedWebSocket`` has the same shape as ``SFeedWebSocket`` — ``connect()``,
+        ``close()``, ``__aiter__`` — which is why the same bridge drains it unchanged. It has no
+        subscribe methods and needs none.
+        """
+        return self._neo.create_order_feed()
 
     def _start_bridge(self) -> None:
         """Bring the bridge up if it is down, and reset per-run state when a new run begins."""
@@ -293,26 +338,71 @@ class LiveFeedCoordinator:
             subscribed.append(u)
         return subscribed
 
-    def _subscribe_order_feed(self) -> None:
-        """Attach the order feed, tolerating a broker that no longer offers the callback one.
+    def _start_order_feed(self) -> bool:
+        """Bring the order-feed bridge up. True when it is running on return.
 
-        v3 removed it (``NeoAPI.subscribe_to_orderfeed`` raises ``NotImplementedError``; the
-        replacement is the async ``create_order_feed()``), and order updates no longer carry our
-        correlation tag, so wiring it is its own piece of work. Until then this logs at error
-        level rather than failing ``start()`` — losing order events must not also cost the
-        candles and the option chain this migration exists to restore.
+        v3's callback order feed is gone (``subscribe_to_orderfeed`` raises
+        ``NotImplementedError``; nothing calls it any more). The replacement,
+        ``create_order_feed()``, needs no subscribe at all: once connected the socket pushes this
+        account's own order and position updates.
+
+        A broker surface that cannot offer it is still reported as ``order_feed_unavailable`` at
+        error level — without this feed fills are invisible between 5s reconciles and
+        ``ExitManager`` never arms, i.e. a live position with no stop-loss. It does NOT fail
+        ``start()``: losing order events must not also cost the candles and the option chain.
         """
-        try:
-            self._order_feed.subscribe()
-        except NotImplementedError as exc:
+        if self._order_bridge.is_running():
+            return True
+        if not callable(getattr(self._neo, "create_order_feed", None)):
             log.error(
                 "order_feed_unavailable",
-                error=str(exc),
-                hint="v3 dropped the callback order feed; fills arrive only via reconcile() "
-                     "until create_order_feed() is wired",
+                detail="this broker client offers no create_order_feed(); fills arrive ONLY via "
+                       "the 5s reconcile, so exits can be unarmed on a live position",
             )
-        except Exception as exc:  # noqa: BLE001
-            log.error("order_feed_subscribe_failed", error=str(exc))
+            return False
+        self._order_feed_started_at = time.monotonic()
+        self._order_bridge.start()
+        if not self._order_bridge.is_running():
+            # start() leaves no run behind only if the thread died immediately; the cause went
+            # through on_error, but the outcome deserves its own line.
+            log.error(
+                "order_feed_start_failed",
+                detail="the order-feed bridge did not come up; fills arrive only via reconcile",
+            )
+            return False
+        log.info("order_feed_started")
+        return True
+
+    def ensure_order_feed(self) -> bool:
+        """Restart the order feed if its run has ended. Returns True if it is running.
+
+        Idempotent and cheap, meant to be called from the trading loop: the quote feed's
+        staleness says NOTHING about the order feed (an order feed is legitimately silent for
+        hours), and when the order bridge's run ends — a refused connect, an exhausted reconnect,
+        an iterator that stopped — nothing else would bring it back. Rate-limited to
+        ``feed_recover_cooldown_seconds`` and gated on the feed window, like ``reconnect()``.
+        """
+        if self._order_bridge.is_running():
+            return True
+        if not self._feed_window_open():
+            return False  # the broker drops idle sockets after hours; chasing them buys nothing
+        last = self._order_feed_started_at
+        if last is not None and (time.monotonic() - last) < self._order_feed_retry_seconds:
+            return False
+        log.warning(
+            "order_feed_down_restarting",
+            detail="the order-feed run has ended; fills are invisible until it is back",
+        )
+        return self._start_order_feed()
+
+    def is_order_feed_running(self) -> bool:
+        """True while the order-feed bridge is connecting or delivering.
+
+        NOT health — see ``SFeedThread.is_running``. It answers "is there a run at all", which is
+        what tells an operator (and ``ensure_order_feed``) that order updates stopped arriving
+        for a structural reason rather than because nothing happened.
+        """
+        return self._order_bridge.is_running()
 
     # -- Callbacks from the bridge thread ----------------------------------------------
 
@@ -327,6 +417,24 @@ class LiveFeedCoordinator:
         subscribe/submit finds the bridge dead. It therefore touches no coordinator state.
         """
         log.warning("feed_error", error=str(error))
+
+    def _on_order_feed_error(self, error: Exception) -> None:
+        """Every way the order feed can die arrives here, and all of them are ERRORS.
+
+        This is the one feed whose silence cannot be measured: no orders means no frames, so
+        there is no heartbeat to go stale. The bridge's contract is that a failed connect, a
+        drain exception and an exhausted iterator all report here and then end the run — so this
+        line, plus ``is_order_feed_running()``, is the whole signal that fills have stopped
+        being delivered. ``ensure_order_feed()`` (trading loop) does the recovery; like
+        ``_on_error`` this touches no state, because a late error from a departed run can arrive
+        after a new one is already up.
+        """
+        log.error(
+            "order_feed_error",
+            error=str(error),
+            detail="order updates are NOT arriving; fills stay invisible until the 5s reconcile "
+                   "sees them, so exits can be unarmed on a live position",
+        )
 
     # -- Policy ------------------------------------------------------------------------
 

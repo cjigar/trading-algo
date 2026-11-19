@@ -15,7 +15,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 
 from algo_trading.broker.base import BrokerClient, OrderRejected
-from algo_trading.broker.order_feed import normalize_order_event
+from algo_trading.broker.order_feed import OrderTagRegistry, normalize_order_event
 from algo_trading.config.settings import Settings
 from algo_trading.domain.enums import OrderState
 from algo_trading.domain.models import OrderEvent, OrderRequest, Trade
@@ -56,6 +56,7 @@ class OrderManager:
         settings: Settings,
         on_fill: FillCallback | None = None,
         on_unknown_outcome: UnknownOutcomeCallback | None = None,
+        tags: OrderTagRegistry | None = None,
     ) -> None:
         self._broker = broker
         self._repo = repo
@@ -63,6 +64,15 @@ class OrderManager:
         self._on_fill = on_fill
         self._on_unknown_outcome = on_unknown_outcome
         self._pending: dict[str, OrderRequest] = {}  # client_tag -> request
+        # broker_order_id -> client_tag, for the v3 order feed: its frames carry no tag at all,
+        # so this map is the ONLY way a fill reaches the right leg. Shared with the feed handler
+        # (the orchestrator passes one registry to both); a private one keeps paper mode working.
+        self._tags = tags if tags is not None else OrderTagRegistry()
+
+    @property
+    def tags(self) -> OrderTagRegistry:
+        """The ``broker_order_id -> client_tag`` map this manager writes at submit time."""
+        return self._tags
 
     # -- Submission --------------------------------------------------------------------
 
@@ -126,6 +136,11 @@ class OrderManager:
                 message="submitted",
             )
         )
+        # AFTER the ACK, deliberately. The order feed is faster than this REST response, so a
+        # ``complete`` frame for this order can already be held by the feed handler; learning the
+        # id replays it immediately. Mapping before the ACK would let that replayed FILLED event
+        # be overwritten by the ACK above, leaving a filled order reading ACKNOWLEDGED.
+        self._tags.remember(order_id, leg.client_tag)
         return order_id
 
     def _note_unknown_outcome(

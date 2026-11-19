@@ -18,14 +18,16 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from freezegun import freeze_time
+from structlog.testing import capture_logs
 
 from algo_trading.broker.live_feed import LiveFeedCoordinator
-from algo_trading.broker.order_feed import is_order_message
+from algo_trading.broker.order_feed import OrderTagRegistry, is_order_message
 from algo_trading.config.settings import get_settings
 from algo_trading.core.orchestrator import Orchestrator
 from algo_trading.domain.enums import (
     ExchangeSegment,
     OptionType,
+    OrderState,
     TradingMode,
     Underlying,
 )
@@ -40,6 +42,7 @@ from tests.fake_sfeed import (
     LegacyOrderFeedNeo,
     index,
     lite,
+    order_update,
     scrip,
     wait_for,
 )
@@ -73,19 +76,21 @@ def coordinator():
     """
     made: list[tuple[LiveFeedCoordinator, FakeNeoV3]] = []
 
-    def make(neo, *, feed_window=lambda: True, **overrides):
+    def make(neo, *, feed_window=lambda: True, order_tags=None, on_unattributed=None,
+             **overrides):
         ticks: list = []
         events: list = []
         coord = LiveFeedCoordinator(
             _settings(**overrides), neo,
             on_tick=ticks.append, on_order_event=events.append, feed_window=feed_window,
+            order_tags=order_tags, on_unattributed_order=on_unattributed,
         )
         made.append((coord, neo))
         return coord, ticks, events
 
     yield make
     for coord, neo in made:
-        for ws in neo.sockets:
+        for ws in [*neo.sockets, *neo.order_sockets]:
             # Never leave a bridge thread parked inside connect() or a subscribe call.
             ws.release_connect()
             ws.release_subscribe()
@@ -112,7 +117,11 @@ def test_start_subscribes_index_feeds_and_the_order_feed(coordinator):
 
     ws = neo.sockets[0]
     assert wait_for(lambda: ws.subscribed.get(NIFTY_TOKEN) == "subscribe_index")
-    assert neo.orderfeed is True
+    # The order feed is a SECOND socket (``create_order_feed``), and it needs no subscribe: the
+    # server pushes this account's own order/position updates once connected.
+    assert wait_for(lambda: bool(neo.order_sockets) and neo.order_sockets[0].connected)
+    assert neo.order_sockets[0].calls == []
+    assert coord.is_order_feed_running() is True
 
 
 def test_start_skips_a_missing_index_token(coordinator):
@@ -124,20 +133,39 @@ def test_start_skips_a_missing_index_token(coordinator):
     ws = neo.sockets[0]
     assert wait_for(lambda: ws.connected)
     assert ws.calls == []  # nothing to subscribe
-    assert neo.orderfeed is True  # the order feed is still attempted
+    assert wait_for(lambda: bool(neo.order_sockets))  # the order feed is still started
 
 
-def test_start_survives_a_broker_whose_legacy_order_feed_is_gone(coordinator):
-    """v3 removed the callback order feed: ``subscribe_to_orderfeed()`` RAISES. That must not
-    take the market-data feed down with it — losing candles is what this migration exists to
-    fix."""
+def test_start_survives_a_broker_with_no_order_feed_and_says_so(coordinator):
+    """A client offering neither feed must not take the market data down with it — losing
+    candles is what this migration exists to fix — but the loss of order events is an ERROR:
+    without it fills are invisible between reconciles and exits never arm."""
     neo = LegacyOrderFeedNeo()
     coord, _ticks, _events = coordinator(neo)
 
-    assert coord.start() == [Underlying.NIFTY]
+    with capture_logs() as logs:
+        assert coord.start() == [Underlying.NIFTY]
 
     ws = neo.sockets[0]
     assert wait_for(lambda: ws.subscribed.get(NIFTY_TOKEN) == "subscribe_index")
+    unavailable = [e for e in logs if e["event"] == "order_feed_unavailable"]
+    assert len(unavailable) == 1 and unavailable[0]["log_level"] == "error"
+    assert coord.is_order_feed_running() is False
+
+
+def test_a_working_order_feed_stops_reporting_itself_unavailable(coordinator):
+    """``order_feed_unavailable`` fired on every startup while the feed was unwired. It must not
+    fire when the feed works, or the one error that matters becomes background noise."""
+    neo = FakeNeoV3()
+    coord, _ticks, _events = coordinator(neo)
+
+    with capture_logs() as logs:
+        coord.start()
+        assert wait_for(lambda: bool(neo.order_sockets) and neo.order_sockets[0].connected)
+
+    kinds = {e["event"] for e in logs}
+    assert "order_feed_unavailable" not in kinds
+    assert "order_feed_started" in kinds
 
 
 def test_subscribe_option_uses_full_scrips_so_open_interest_survives(coordinator):
@@ -343,15 +371,102 @@ def test_reconnect_resubscribes_every_token_including_the_option_chain(coordinat
     assert all(second.subscribed[t] == "subscribe_scrips" for t in options)
 
 
-def test_reconnect_resubscribes_the_order_feed(coordinator):
+def test_reconnect_revives_an_order_feed_whose_run_died(coordinator):
+    """The order feed has no heartbeat (no orders means no frames), so a run that ended is only
+    noticed structurally. A reconnect must bring it back on a fresh socket."""
     neo = FakeNeoV3()
     coord, _ticks, _events = coordinator(neo)
     coord.start()
     assert wait_for(lambda: neo.sockets[0].connected)
-    neo.orderfeed = False  # simulate the socket going away
+    assert wait_for(lambda: bool(neo.order_sockets))
+    coord._order_bridge.stop()  # the run ends: exactly what a refused/exhausted socket leaves
+    assert coord.is_order_feed_running() is False
 
     assert coord.reconnect() is True
-    assert neo.orderfeed is True
+
+    assert wait_for(lambda: len(neo.order_sockets) == 2)
+    assert coord.is_order_feed_running() is True
+
+
+def test_a_healthy_order_feed_is_not_restarted_by_a_quote_reconnect(coordinator):
+    """A quote-feed restart must not throw away a working order feed (and its socket budget)."""
+    neo = FakeNeoV3()
+    coord, _ticks, _events = coordinator(neo)
+    coord.start()
+    assert wait_for(lambda: bool(neo.order_sockets) and neo.order_sockets[0].connected)
+
+    assert coord.reconnect() is True
+
+    assert len(neo.order_sockets) == 1
+
+
+def test_ensure_order_feed_is_rate_limited_and_silent_off_hours(coordinator):
+    window = {"open": True}
+    neo = FakeNeoV3()
+    coord, _ticks, _events = coordinator(neo, feed_window=lambda: window["open"])
+    coord.start()
+    assert wait_for(lambda: bool(neo.order_sockets))
+    coord._order_bridge.stop()
+
+    window["open"] = False
+    assert coord.ensure_order_feed() is False  # off-hours: left dead on purpose
+    assert len(neo.order_sockets) == 1
+
+    window["open"] = True
+    assert coord.ensure_order_feed() is False  # inside the retry cooldown
+    assert len(neo.order_sockets) == 1
+
+    coord._order_feed_retry_seconds = 0.0
+    assert coord.ensure_order_feed() is True
+    assert wait_for(lambda: len(neo.order_sockets) == 2)
+
+
+def test_an_order_frame_from_the_socket_is_attributed_and_published(coordinator):
+    """End to end over the REAL bridge: the frame carries only ``nOrdNo``, and the registry is
+    what turns it into an event the order manager can book."""
+    registry = OrderTagRegistry()
+    registry.remember("B7", "tag-7")
+    neo = FakeNeoV3()
+    coord, _ticks, events = coordinator(neo, order_tags=registry)
+    coord.start()
+    assert wait_for(lambda: bool(neo.order_sockets) and neo.order_sockets[0].connected)
+
+    neo.order_sockets[0].push(order_update("B7", status="complete", quantity=75, avg="88"))
+
+    assert wait_for(lambda: bool(events))
+    assert events[0].client_tag == "tag-7"
+    assert events[0].state is OrderState.FILLED
+    assert events[0].filled_quantity == 75
+    assert events[0].average_price == Decimal("88")
+
+
+def test_an_unattributable_fill_from_the_socket_reaches_the_hook(coordinator):
+    seen: list = []
+    neo = FakeNeoV3()
+    coord, _ticks, events = coordinator(neo, on_unattributed=seen.append)
+    coord.start()
+    assert wait_for(lambda: bool(neo.order_sockets) and neo.order_sockets[0].connected)
+
+    neo.order_sockets[0].push(order_update("NOPE", status="complete", quantity=75))
+
+    assert wait_for(lambda: bool(seen))
+    assert seen[0].broker_order_id == "NOPE"
+    assert events == []  # never published as a tagless event
+
+
+def test_an_order_feed_that_dies_is_reported_at_error_level(coordinator):
+    """The only signal this feed has: it cannot go stale, so every way it ends must be loud."""
+    dead = FakeFeedWs(connect_error=RuntimeError("order feed refused"))
+    neo = FakeNeoV3(order_sockets=(dead,))
+    coord, _ticks, _events = coordinator(neo)
+
+    with capture_logs() as logs:
+        coord.start()
+        assert wait_for(lambda: not coord.is_order_feed_running())
+
+    errors = [e for e in logs if e["event"] == "order_feed_error"]
+    assert errors and errors[0]["log_level"] == "error"
+    assert "order feed refused" in errors[0]["error"]
 
 
 def test_reconnect_is_refused_off_hours(coordinator):
@@ -600,10 +715,12 @@ def test_a_cash_segment_equity_mark_is_not_routed_as_an_index_tick(engine):
 
 
 class _FakeCoordinator:
-    def __init__(self, stale: bool, reconnect_ok: bool = True):
+    def __init__(self, stale: bool, reconnect_ok: bool = True, ensure_error: Exception | None = None):
         self.stale = stale
         self.reconnect_ok = reconnect_ok
         self.reconnects = 0
+        self.ensures = 0
+        self.ensure_error = ensure_error
 
     def is_stale(self) -> bool:
         return self.stale
@@ -611,6 +728,12 @@ class _FakeCoordinator:
     def reconnect(self) -> bool:
         self.reconnects += 1
         return self.reconnect_ok
+
+    def ensure_order_feed(self) -> bool:
+        self.ensures += 1
+        if self.ensure_error is not None:
+            raise self.ensure_error
+        return True
 
 
 def _orch_with_coordinator(engine, coordinator, **overrides):

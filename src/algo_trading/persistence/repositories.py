@@ -245,6 +245,27 @@ class Repository:
             row = session.get(OrderRow, client_tag)
             return row.state if row else None
 
+    def client_tag_for_broker_order_id(self, broker_order_id: str) -> str | None:
+        """The client tag an order was submitted under, by the broker's order id.
+
+        The persisted half of the ``broker_order_id -> client_tag`` map the v3 order feed needs:
+        ``OrderData`` carries no tag at all, so a process that restarted mid-order can only
+        attribute its fills through this row (written by ``record_new_order`` before the submit
+        and stamped with the id by the ACK event). Newest row wins if a broker ever reissues an
+        id across days.
+        """
+        if not broker_order_id:
+            return None
+        with Session(self._engine) as session:
+            stmt = (
+                select(OrderRow)
+                .where(OrderRow.broker_order_id == str(broker_order_id))
+                .order_by(col(OrderRow.created_at).desc())
+                .limit(1)
+            )
+            row = session.exec(stmt).first()
+            return row.client_tag if row is not None else None
+
     def open_orders(self, trading_day: date | None = None) -> list[OrderRow]:
         with Session(self._engine) as session:
             stmt = select(OrderRow).where(

@@ -24,7 +24,15 @@ import time
 from collections import deque
 from typing import Any
 
-from neo_api_client import SFeedIndex, SFeedScrip, SFeedScripLite
+from neo_api_client import (
+    OrderData,
+    OrderUpdate,
+    PositionData,
+    PositionUpdate,
+    SFeedIndex,
+    SFeedScrip,
+    SFeedScripLite,
+)
 
 _POLL_S = 0.005
 
@@ -174,17 +182,24 @@ class FakeFeedWs:
 
 
 class FakeNeoV3:
-    """NeoAPI stand-in with v3's feed surface: ``create_websocket()``.
+    """NeoAPI stand-in with v3's feed surface: ``create_websocket()`` + ``create_order_feed()``.
 
     Sockets handed out are recorded in ``sockets``, so a test can assert which generation a
     subscription landed on. Once the supplied sockets run out a fresh one is created, so a test
     that only cares about the first run does not have to enumerate restarts.
+
+    ``create_order_feed()`` hands out ``FakeFeedWs`` too: the real ``OrderFeedWebSocket`` has the
+    same shape as ``SFeedWebSocket`` (``connect`` / ``close`` / ``__aiter__``), minus the
+    subscribe methods — it needs no subscription, the server pushes the account's own updates —
+    which is why it bridges through the same ``SFeedThread``. Order sockets are recorded
+    separately in ``order_sockets``.
     """
 
-    def __init__(self, *sockets: FakeFeedWs) -> None:
+    def __init__(self, *sockets: FakeFeedWs, order_sockets: tuple[FakeFeedWs, ...] = ()) -> None:
         self._pending = iter(sockets)
         self.sockets: list[FakeFeedWs] = []
-        self.orderfeed = False
+        self._pending_order = iter(order_sockets)
+        self.order_sockets: list[FakeFeedWs] = []
 
     @property
     def create_calls(self) -> int:
@@ -195,19 +210,77 @@ class FakeNeoV3:
         self.sockets.append(ws)
         return ws
 
-    def subscribe_to_orderfeed(self) -> None:
-        self.orderfeed = True
-
-
-class LegacyOrderFeedNeo(FakeNeoV3):
-    """What the installed SDK really does: the callback order feed was removed in 2.2.0, so
-    ``subscribe_to_orderfeed()`` raises (``neo_api.py:978``)."""
+    def create_order_feed(self, **_kwargs: Any) -> FakeFeedWs:
+        ws = next(self._pending_order, None) or FakeFeedWs()
+        self.order_sockets.append(ws)
+        return ws
 
     def subscribe_to_orderfeed(self) -> None:
+        """The installed SDK raises here (``neo_api.py:978``); nothing may call it any more."""
         raise NotImplementedError(
             "The callback-based WebSocket (subscribe/un_subscribe/subscribe_to_orderfeed) has "
             "been removed in 2.2.0."
         )
+
+
+class LegacyOrderFeedNeo(FakeNeoV3):
+    """A broker surface with NO order feed at all: the legacy callback feed raises and the v3
+    replacement is absent. Losing order events must not cost the market-data feed as well."""
+
+    create_order_feed = None  # present but not callable, like an SDK without the replacement
+
+
+# -- order-feed message builders (real v3 models) --------------------------------------
+
+
+def order_update(
+    order_id: str,
+    *,
+    status: str = "complete",
+    quantity: int = 75,
+    filled: int | None = None,
+    avg: str = "100",
+    symbol: str = "NIFTY25JAN23000CE",
+    token: str = "11536",
+    side: str = "B",
+    at: int | None = None,
+    **extra: Any,
+) -> OrderUpdate:
+    """One ``order`` frame. ``OrderData`` carries NO client tag — that is the whole problem."""
+    filled = quantity if filled is None else filled
+    data = {
+        "nOrdNo": order_id,
+        "ordSt": status,
+        "qty": quantity,
+        "fldQty": filled,
+        "unFldSz": max(quantity - filled, 0),
+        "avgPrc": avg,
+        "trnsTp": side,
+        "prcTp": "L",
+        "prod": "NRML",
+        "exSeg": "nse_fo",
+        "sym": symbol,
+        "trdSym": symbol,
+        "tok": token,
+        "ordDtTm": "19-Nov-2026 10:30:00",
+        **extra,
+    }
+    if at is not None:
+        data["updRecvTm"] = at
+    return OrderUpdate(type="order", data=OrderData(**data))
+
+
+def position_update(symbol: str = "NIFTY25JAN23000CE", *, buy_qty: str = "75") -> PositionUpdate:
+    """One ``position`` frame. The order feed carries these too, so the handler must not read
+    every frame as an order."""
+    return PositionUpdate(
+        type="position",
+        data=PositionData(
+            actId="ACC1", sym=symbol, exSeg="nse_fo", prod="NRML",
+            flBuyQty=buy_qty, flSellQty="0", buyAmt="7500", sellAmt="0",
+            posFlg="true", sqrFlg="Y", lotSz="75", multiplier="1", hsUpTm="10:30:00",
+        ),
+    )
 
 
 # -- message builders (real v3 models) -------------------------------------------------
