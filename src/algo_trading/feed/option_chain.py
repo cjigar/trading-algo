@@ -245,7 +245,7 @@ class OptionChainManager:
             if n == 1 or n % 10 == 0:  # visible, not per-evaluation noise
                 log.warning("chain_snapshot_band_drifted", underlying=self._underlying.value,
                             atm=str(self._atm), consecutive=n, total=self.band_drift_fallbacks)
-        elif state == "stale":
+        elif state == "stale" and self._rest is not None:
             log.warning("option_chain_snapshot_stale", underlying=self._underlying.value,
                         age_s=round(time.monotonic() - self._rest[0], 1))
             self._rest = None  # announce once; the feed drives until the next good snapshot
