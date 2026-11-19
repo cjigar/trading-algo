@@ -141,7 +141,7 @@ class OrderManager:
             "order_submit_outcome_unknown",
             client_tag=leg.client_tag,
             symbol=leg.instrument.trading_symbol,
-            side=leg.side.value,
+            txn_type=leg.side.value,
             quantity=leg.quantity,
             is_exit=leg.is_exit,
             error=str(exc),
@@ -159,7 +159,7 @@ class OrderManager:
                     "side": leg.side.value,
                     "quantity": leg.quantity,
                     "is_exit": leg.is_exit,
-                    "submitted_at": submitted_at,
+                    "submitted_at": _naive_utc(submitted_at),
                 },
             )
         except Exception:  # noqa: BLE001 - an audit write must not mask the broker error
@@ -184,17 +184,30 @@ class OrderManager:
 
     # -- Event handling ----------------------------------------------------------------
 
-    def handle_event(self, event: OrderEvent) -> None:
+    def handle_event(self, event: OrderEvent) -> bool:
+        """Apply an order event. Returns True when it RECORDED a fill.
+
+        The return value is load-bearing for the reconcile of an unconfirmed write: releasing an
+        entry block on an order the broker says filled is only safe once the fill has actually
+        reached the position tracker, otherwise ``open_position_count()`` stays 0 on a live leg.
+        """
         self._repo.apply_order_event(event)
         if event.state is OrderState.FILLED and event.filled_quantity > 0:
-            self._record_fill(event)
-        elif event.state is OrderState.REJECTED:
+            return self._record_fill(event)
+        if event.state is OrderState.REJECTED:
             self._repo.record_audit("order_rejected", event.message, {"client_tag": event.client_tag})
+        return False
 
-    def _record_fill(self, event: OrderEvent) -> None:
+    def _record_fill(self, event: OrderEvent) -> bool:
+        """Record the trade for a fill. False when the order is not one we track locally."""
         request = self._pending.get(event.client_tag)
         if request is None:
-            return  # fill for an order we don't track (e.g. reconciled externally)
+            # A fill for an order this process never held (e.g. reconciled externally, or after
+            # a restart). Reported rather than swallowed: a caller deciding whether exposure is
+            # now visible to the position tracker must be able to tell this apart from success.
+            log.warning("fill_for_untracked_order", client_tag=event.client_tag,
+                        broker_order_id=event.broker_order_id, filled=event.filled_quantity)
+            return False
         trade = Trade(
             client_tag=event.client_tag,
             broker_order_id=event.broker_order_id,
@@ -209,7 +222,8 @@ class OrderManager:
             self._on_fill(trade)
         self._pending.pop(event.client_tag, None)
         log.info("fill_recorded", client_tag=event.client_tag, qty=trade.quantity,
-                 price=str(trade.price), side=trade.side.value)
+                 price=str(trade.price), txn_type=trade.side.value)
+        return True
 
     # -- Reconciliation ----------------------------------------------------------------
 
@@ -269,3 +283,9 @@ class OrderManager:
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def _naive_utc(dt: datetime) -> datetime:
+    """A datetime as naive UTC -- this repo's storage convention everywhere. The risk manager
+    persists the same instant the same way, and the two rows describe one event."""
+    return dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo is not None else dt

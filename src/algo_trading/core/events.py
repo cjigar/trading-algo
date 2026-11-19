@@ -27,7 +27,10 @@ class Topic(str, Enum):
     CONTROL = "control"
 
 
-Handler = Callable[[Any], None]
+# A handler's return value is DISCARDED by publish(); the alias says Any rather than None so a
+# subscriber that also has a useful return (OrderManager.handle_event reports whether it booked a
+# fill) can be wired here without a wrapper that would hide it.
+Handler = Callable[[Any], Any]
 
 
 class EventBus:

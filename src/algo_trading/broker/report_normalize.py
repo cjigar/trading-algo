@@ -117,13 +117,19 @@ def _parse_ts(v: Any) -> datetime | None:
 # The originally-guessed names are kept at the end -- they cost nothing and cover an SDK that
 # does echo them.
 ORDER_TAG_CANDIDATES = [
-    "rmk", "exUsrInfo", "strategyCode", "GuiOrdId", "symOrdId",
+    "rmk", "exUsrInfo", "strategyCode",
     "tag", "usrOrdId", "client_tag", "userOrderId",
 ]
+# DELIBERATELY NOT candidates: ``GuiOrdId`` and ``symOrdId`` are identifiers the BROKER invents
+# (``GuiOrdId`` is a distinct "ZXYTU-<uuid>" on every row), so our tag can never land in them.
+# Treating them as tags made every real report look fully tagged, which silently disabled the
+# "neither channel could identify the order -> hold" guard downstream.
 
 # Values these columns carry when the broker means "nothing here". Treating one as a tag would
 # map every untagged row onto a single key and make an unmatched order look provably absent.
-_TAG_PLACEHOLDERS = frozenset({"na", "n/a", "none", "null", "-", "0"})
+_TAG_PLACEHOLDERS = frozenset({
+    "na", "n/a", "n.a.", "none", "null", "nil", "-", "--", "---", "0", "0.0", "false",
+})
 
 # Where an order-report row carries the instrument token (absent from ORDER_FIELD_CANDIDATES,
 # which feeds the dashboard's order table and never needed it).

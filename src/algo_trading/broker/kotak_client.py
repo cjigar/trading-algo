@@ -262,7 +262,9 @@ class KotakClient:
         """The rows of an order/trade report, or a BrokerError when the response is unreadable.
 
         The live envelope (probed read-only against the real account) carries exactly
-        ``{'stat', 'data', 'stCode'}`` with ``data`` a list. ``_as_list`` must NOT be used here:
+        ``{'stat', 'data', 'stCode'}`` with ``data`` a list. ``stat`` must say ``Ok``: an error
+        envelope carrying ``"data": []`` is NOT an empty account. ``_as_list`` must NOT be used
+        here:
         it maps ``None`` to ``[]`` and an error dict to ``[error_dict]``, so an unreadable
         response reads back as "the broker holds no orders" -- or as one fabricated order. That
         is the one answer these endpoints must never invent, because a caller deciding whether a
@@ -274,14 +276,29 @@ class KotakClient:
         means the account holds none, and it is what lets a blocked entry be released.
         """
         if isinstance(resp, list):
-            return [row for row in resp if isinstance(row, dict)]
-        if isinstance(resp, dict) and "stat" in resp and isinstance(resp.get("data"), list):
-            return [row for row in resp["data"] if isinstance(row, dict)]
-        raise BrokerError(
-            f"{endpoint} response is not a readable report envelope "
-            f"({type(resp).__name__}): {str(resp)[:200]!r}",
-            retryable=True,
-        )
+            rows: list = resp
+        elif isinstance(resp, dict) and str(resp.get("stat", "")).lower() == "ok" and isinstance(
+            resp.get("data"), list
+        ):
+            rows = resp["data"]
+        else:
+            # Includes {"stat": "Not_Ok", "data": []}: an ERROR envelope that happens to carry an
+            # empty list. Checking the shape alone read that as "the broker holds no orders".
+            raise BrokerError(
+                f"{endpoint} response is not a successful report envelope "
+                f"({type(resp).__name__}): {str(resp)[:200]!r}",
+                retryable=True,
+            )
+        kept = [row for row in rows if isinstance(row, dict)]
+        if len(kept) != len(rows):
+            # Dropping rows silently and reporting the survivors is its own data loss: the caller
+            # clears before re-inserting, and a partial report would delete what it cannot see.
+            raise BrokerError(
+                f"{endpoint} response carried {len(rows) - len(kept)} unreadable row(s) of "
+                f"{len(rows)}; refusing a partial report",
+                retryable=True,
+            )
+        return kept
 
     def historical_candles(
         self,

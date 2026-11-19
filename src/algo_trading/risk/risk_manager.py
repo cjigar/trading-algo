@@ -255,7 +255,7 @@ class RiskManager:
             "entry_blocked_unknown_submit",
             trading_symbol=trading_symbol,
             client_tag=client_tag,
-            side=side,
+            txn_type=side,
             quantity=quantity,
             error=error,
             detail="the broker may already hold this order; new ENTRIES for this instrument are "

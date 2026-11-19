@@ -675,3 +675,52 @@ def test_order_report_raises_rather_than_reporting_an_empty_account(resp):
         client.order_report()
     assert not isinstance(ei.value, OrderRejected)
     assert "order_report" in str(ei.value)
+
+
+@pytest.mark.parametrize(
+    "resp",
+    [
+        {"stat": "Not_Ok", "data": [], "stCode": 500, "errMsg": "boom"},  # error WITH a data key
+        {"stat": "Ok", "data": ["err"]},        # envelope fine, every row unreadable
+        ["Internal Server Error"],              # a bare list of junk
+        {"stat": "", "data": []},               # no verdict at all
+    ],
+)
+def test_order_report_refuses_an_error_envelope_that_carries_an_empty_data_list(resp):
+    # These all returned [] and read as "the broker holds no orders": they release an entry block
+    # on non-proof, and replace_broker_trades clears before inserting, so the day's trade
+    # snapshot is WIPED. The round-1 test only covered the variant with no `data` key at all.
+    from algo_trading.broker.base import BrokerError
+
+    with pytest.raises(BrokerError):
+        _report_client(resp).order_report()
+
+
+def test_order_report_refuses_a_partially_unreadable_payload():
+    # Silently dropping the junk row and then clear-and-reinserting the survivors is silent loss.
+    from algo_trading.broker.base import BrokerError
+
+    resp = _envelope([{"nOrdNo": "1", "trdSym": "X"}, "junk"])
+    with pytest.raises(BrokerError) as ei:
+        _report_client(resp).order_report()
+    assert "unreadable" in str(ei.value)
+
+
+def test_trade_report_applies_the_same_envelope_guard():
+    from algo_trading.broker.base import BrokerError
+
+    class _TradeNeo:
+        def __init__(self, resp):
+            self.resp = resp
+
+        def trade_report(self):
+            return self.resp
+
+    from algo_trading.broker.kotak_client import KotakClient as _KC
+
+    rows = [{"flTrdId": "T1", "pTrdSymbol": "NIFTY23200CE"}]
+    assert _KC(get_settings(), neo_client=_TradeNeo(_envelope(rows))).trade_report() == rows
+    bad = _KC(get_settings(), neo_client=_TradeNeo({"stat": "Not_Ok", "data": []}))
+    bad._call.retry.sleep = lambda _s: None  # type: ignore[attr-defined]
+    with pytest.raises(BrokerError):
+        bad.trade_report()

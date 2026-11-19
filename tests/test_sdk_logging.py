@@ -198,3 +198,32 @@ def test_leak_closed_in_process_that_never_calls_configure_logging(tmp_path) -> 
     for blob in (proc.stdout, proc.stderr, written):
         for secret in ("+919876543210", "ZXYTU", "s3cr3t-mpin", "s3***3t", "246810", "24***10"):
             assert secret not in blob
+
+
+# -- Log keys must survive the scrubbers that run in production ----------------------------
+
+
+def test_unconfirmed_submit_log_keys_are_not_masked_in_production():
+    """The keys the unconfirmed-write events use must reach the log file unmasked.
+
+    ``structlog.testing.capture_logs`` bypasses the processor chain, so a test that only reads
+    captured events cannot see this: the scrubbers run in the real pipeline. The side of a
+    possibly-live order was rendered ``***`` in exactly the logs this mechanism exists to
+    produce, because every key containing "sid" is treated as a session id.
+    """
+    from algo_trading.observability.logging import _SDK_SENSITIVE_KEY_RE, _SENSITIVE_KEY_RE
+
+    for key in ("txn_type", "client_tag", "trading_symbol", "instrument_token", "matched_column",
+                "broker_order_id", "broker_order_ids", "submitted_at", "report_rows",
+                "tag_columns", "unreadable_rows", "quantity", "outcome", "row_tag", "filled",
+                "states", "pending", "is_exit", "matched_by", "window_order_ids", "tag_order_id"):
+        assert not _SDK_SENSITIVE_KEY_RE.search(key), key
+        assert not _SENSITIVE_KEY_RE.search(key), key
+
+
+def test_side_and_order_side_really_are_masked():
+    # Why the field is named txn_type: BOTH obvious names contain "sid" and are scrubbed.
+    from algo_trading.observability.logging import _SDK_SENSITIVE_KEY_RE
+
+    assert _SDK_SENSITIVE_KEY_RE.search("side")
+    assert _SDK_SENSITIVE_KEY_RE.search("order_side")

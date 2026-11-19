@@ -720,16 +720,25 @@ def test_window_match_ignores_a_different_leg_in_the_window(scrip, engine):
     assert orch.risk.unknown_submits == {}
 
 
-def test_window_match_releases_when_every_match_was_cancelled(scrip, engine):
+def test_a_window_only_cancelled_match_holds_until_a_tag_confirms_it(scrip, engine):
+    # Round 1 released here. It is not proof: an untagged cancelled lookalike satisfies the
+    # window just as well as our own cancelled order (see IMPORTANT 2). Only a tag-confirmed
+    # terminal row releases.
     broker = _AmbiguousBroker()
     orch = _ambiguous_orch(scrip, engine, broker)
     orch.evaluate_oi(now=FRIDAY)
     record = orch.risk.unknown_submits["NIFTY23200CE"]
+    inside = _ist_stamp(record.submitted_at, minutes=1)
 
-    broker.report = [_live_row(qty=record.quantity, status="cancelled",
-                               when=_ist_stamp(record.submitted_at, minutes=1))]
+    broker.report = [_live_row(qty=record.quantity, status="cancelled", when=inside)]
     orch.refresh_broker_account()
-    assert orch.risk.unknown_submits == {}  # nothing executed -> no exposure
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+
+    # The same row, now carrying our tag, IS proof.
+    broker.report = [_live_row(qty=record.quantity, status="cancelled", when=inside,
+                               tag=record.client_tag)]
+    orch.refresh_broker_account()
+    assert orch.risk.unknown_submits == {}  # tag-confirmed, nothing executed -> no exposure
 
 
 def test_a_filled_untagged_window_match_holds_rather_than_inventing_a_trade(scrip, engine):
@@ -776,11 +785,15 @@ def test_the_tag_wins_over_the_window_and_the_matching_column_is_logged(scrip, e
 
 
 def test_an_untagged_report_with_no_timestamps_is_inconclusive(scrip, engine):
-    # Neither channel works: no tag column and no readable order time. Fail closed.
-    broker = _AmbiguousBroker(report=[{"nOrdNo": "B9", "trdSym": "NIFTY23200CE", "ordSt": "open"}])
+    # Neither channel works: our tag matches nothing and no row carries a readable order time.
+    # Uses the FULL live shape -- GuiOrdId present, rmk="NA" -- because the round-1 version of
+    # this test omitted GuiOrdId and so never covered the live row it is named for.
+    broker = _AmbiguousBroker()
     orch = _ambiguous_orch(scrip, engine, broker)
     orch.evaluate_oi(now=FRIDAY)
 
+    broker.report = [_live_row(symbol="NIFTY99999CE", token="99999CE", when="garbage"),
+                     {"nOrdNo": "B9", "trdSym": "NIFTY23200CE", "ordSt": "open"}]
     orch.refresh_broker_account()
     assert "NIFTY23200CE" in orch.risk.unknown_submits
 
@@ -799,3 +812,170 @@ def test_window_includes_an_order_stamped_in_the_same_second_as_the_submit(scrip
     orch.refresh_broker_account()
 
     assert "NIFTY23200CE" in orch.risk.unknown_submits
+
+
+# -- Fix round 2: four paths that released the block without proof --------------------------
+
+
+def test_c1_a_tag_matched_fill_is_booked_before_the_block_is_released(scrip, engine):
+    # CRITICAL 1. order_row_tag matches `rmk`, but normalize_order_event reads the client tag
+    # only from tag/usrOrdId/client_tag -- so event.client_tag was "", handle_event was skipped
+    # and "executed" was returned anyway. The leg was really filled, nothing was booked, and the
+    # next tick placed a SECOND live short on top of it.
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    broker.report = [_live_row(qty=record.quantity, status="complete", filled=record.quantity,
+                               when=_ist_stamp(record.submitted_at, minutes=1),
+                               tag=record.client_tag)]  # our tag, in `rmk`, as it really arrives
+    orch.refresh_broker_account()
+
+    assert orch.risk.unknown_submits == {}            # released: the broker proved it filled
+    pos = orch.positions.position_for("NIFTY23200CE")  # ...and the fill is BOOKED
+    assert pos is not None and pos.side is Side.SELL
+    assert len(orch.repo.trades_for_day()) == 1
+
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1  # max_positions now sees the exposure
+
+
+def test_c1_an_unbookable_tag_matched_fill_holds_instead_of_releasing(scrip, engine):
+    from structlog.testing import capture_logs
+
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    # Simulate a restart: the in-memory pending map is gone, so the fill CANNOT be booked.
+    orch._orders._pending.clear()
+    broker.report = [_live_row(qty=record.quantity, status="complete", filled=record.quantity,
+                               when=_ist_stamp(record.submitted_at, minutes=1),
+                               tag=record.client_tag)]
+    with capture_logs() as logs:
+        orch.refresh_broker_account()
+
+    # Releasing here would leave open_position_count() at 0 on a filled leg: the C1 hazard.
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+    assert "unknown_submit_fill_not_booked" in {e["event"] for e in logs}
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1
+
+
+def test_c2_a_broker_invented_id_is_not_treated_as_our_tag(scrip, engine):
+    # CRITICAL 2 (my lead's round-1 instruction was wrong). GuiOrdId is distinct on every real
+    # row, so including it made rows_by_tag always non-empty and the fail-closed guard dead.
+    # A live-shaped row for our exact leg with an unreadable time must HOLD.
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    broker.report = [_live_row(qty=record.quantity, status="open", when="garbage")]
+    orch.refresh_broker_account()
+
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1
+
+
+def test_i2_a_window_only_cancelled_lookalike_does_not_release_the_block(scrip, engine):
+    # IMPORTANT 2. A manual order for the same leg, cancelled, stamped after our submit is NOT
+    # proof our order is absent. 100 manual trades today sit on instruments this strategy trades.
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    broker.report = [_live_row(qty=record.quantity, status="cancelled",
+                               when=_ist_stamp(record.submitted_at, minutes=2))]
+    orch.refresh_broker_account()
+
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1
+
+
+def test_i2_our_live_order_is_not_released_by_a_cancelled_lookalike(scrip, engine):
+    # IMPORTANT 2(b): our order genuinely open but with an unparseable time, plus a manual
+    # cancelled lookalike -> previously released, then placed order #2 ON TOP OF A LIVE ORDER.
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    broker.report = [
+        _live_row(qty=record.quantity, status="open", when="19-11-2026 14:32"),  # ours, unreadable
+        _live_row(qty=record.quantity, status="cancelled",
+                  when=_ist_stamp(record.submitted_at, minutes=2)),              # manual lookalike
+    ]
+    orch.refresh_broker_account()
+
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1
+
+
+def test_i3_a_window_row_that_cannot_be_normalized_holds_the_block(scrip, engine):
+    from structlog.testing import capture_logs
+
+    # IMPORTANT 3. A row matching instrument+side+quantity+window whose event cannot be built
+    # was dropped from matches, leaving `readable` True -> fell through to absent -> released.
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    orch.evaluate_oi(now=FRIDAY)
+    record = orch.risk.unknown_submits["NIFTY23200CE"]
+
+    row = _live_row(qty=record.quantity, when=_ist_stamp(record.submitted_at, minutes=1))
+    for key in ("ordSt", "rmk", "exUsrInfo", "strategyCode", "GuiOrdId", "symOrdId", "nOrdNo"):
+        row.pop(key, None)  # qualifies on identity + window, but no status and no tag
+    broker.report = [row]
+    with capture_logs() as logs:
+        orch.refresh_broker_account()
+
+    assert "NIFTY23200CE" in orch.risk.unknown_submits
+    assert "unknown_submit_window_row_unreadable" in {e["event"] for e in logs}
+    orch.evaluate_oi(now=FRIDAY)
+    assert len(broker.attempts) == 1
+
+
+def test_the_side_of_a_possibly_live_order_is_readable_in_the_logs(scrip, engine):
+    from structlog.testing import capture_logs
+
+    # The redactor masks any key containing "sid", so `side=` rendered as '***' -- the side of a
+    # possibly-live order was unreadable in the very logs this change exists to produce.
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    with capture_logs() as logs:
+        orch.evaluate_oi(now=FRIDAY)
+
+    armed = [e for e in logs if e["event"] == "entry_blocked_unknown_submit"]
+    assert armed and armed[0]["txn_type"] == "S"
+    submitted = [e for e in logs if e["event"] == "order_submit_outcome_unknown"]
+    assert submitted and submitted[0]["txn_type"] == "S"
+    # Not `side`, and not `order_side` either: both contain "sid" and the production scrubber
+    # masks them (see tests/test_sdk_logging.py).
+    assert all("side" not in k for e in armed + submitted for k in e)
+
+
+def test_reconcile_unknown_submits_is_callable_on_its_own(scrip, engine):
+    # Public API with no caller anywhere; it also double-logged the unavailable event.
+    from structlog.testing import capture_logs
+
+    from algo_trading.broker.base import BrokerError
+
+    broker = _AmbiguousBroker()
+    orch = _ambiguous_orch(scrip, engine, broker)
+    assert orch.reconcile_unknown_submits() == {}  # nothing pending -> no broker call
+
+    orch.evaluate_oi(now=FRIDAY)
+    broker.report_error = BrokerError("Read timed out")
+    with capture_logs() as logs:
+        assert orch.reconcile_unknown_submits() == {}
+    unavailable = [e for e in logs if e["event"] == "unknown_submit_reconcile_unavailable"]
+    assert len(unavailable) == 1  # logged once, not twice
+
+    broker.report_error = None
+    assert orch.reconcile_unknown_submits() == {"NIFTY23200CE": "absent"}

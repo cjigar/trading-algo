@@ -110,11 +110,16 @@ def test_order_row_tag_reads_the_live_responses_candidates():
 
     assert order_row_tag({**_LIVE_ROW, "rmk": "alg-1"}) == ("alg-1", "rmk")
     assert order_row_tag({**_LIVE_ROW, "rmk": "", "exUsrInfo": "alg-2"}) == ("alg-2", "exUsrInfo")
-    # Falls back to the per-order GUI id only after the tag-bearing fields are exhausted.
-    assert order_row_tag({**_LIVE_ROW, "rmk": "", "exUsrInfo": ""}) == (
-        "ZXYTU-cc3d95bc-032b-4cab-aaf3-4ecb784c70f3", "GuiOrdId")
-    # "NA" is the broker's placeholder, not a tag.
+    # A REAL row carries no tag of ours at all. GuiOrdId and symOrdId are identifiers the broker
+    # invents, so they must NOT stand in for one: treating GuiOrdId (distinct on every row) as a
+    # tag made every live report look fully tagged and silently disabled the fail-closed guard
+    # that holds a block when nothing can identify the order.
+    assert order_row_tag(_LIVE_ROW) == ("", "")
+    assert order_row_tag({**_LIVE_ROW, "rmk": "", "exUsrInfo": ""}) == ("", "")
+    # The broker's placeholders are not tags either.
     assert order_row_tag({"rmk": "NA", "symOrdId": "NA"}) == ("", "")
+    for placeholder in ("--", "nil", "0.0", "N.A.", "none", "FALSE"):
+        assert order_row_tag({"rmk": placeholder}) == ("", ""), placeholder
 
 
 def test_order_row_time_is_converted_from_ist_to_naive_utc():
