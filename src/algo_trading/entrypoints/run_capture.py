@@ -56,10 +56,40 @@ def build_capture_orchestrator() -> Orchestrator:
 
 
 _CYCLE_SECONDS = 2.0
+# Indicator candles ride a far slower cadence than the chain: ``historical_data`` is a much
+# heavier call than one option_chain pull, and a 5m/15m candle cannot move faster than this.
+_CANDLES_SECONDS = 300.0
 
 
-def capture_cycle(orch, *, elapsed: float, refresh_every: float, step: float) -> float:
-    """One pass of the capture loop. Returns the new ``elapsed`` counter.
+def capture_warmup(orch) -> None:
+    """Seed the indicator candles so the dashboard's indicator panel is not empty.
+
+    ``nifty_candles`` stayed at ZERO rows in capture mode, so every indicator rendered as
+    ``—``/``na``. The live producer only builds a candle from an INDEX-CASH tick, and that is
+    the dead token Task 12 identified (``last_traded_price=0.0``, never updates) -- it can
+    never produce one. The REST backfill is the only working producer, and it was called from
+    ``run_algo`` alone. It is a READ (``historical_data``); no order is touched, so it is safe
+    in a capture process whose whole point is that it cannot trade.
+
+    Fail-safe: history is a nice-to-have and must never stop chain capture from starting.
+    """
+    try:
+        written = orch.backfill_indicator_candles()
+        log.info("indicator_candles_backfilled", candles=written)
+    except Exception:  # noqa: BLE001
+        log.exception("indicator_backfill_failed")
+
+
+def capture_cycle(
+    orch,
+    *,
+    elapsed: float,
+    refresh_every: float,
+    step: float,
+    candles_elapsed: float = 0.0,
+    candles_every: float = _CANDLES_SECONDS,
+) -> tuple[float, float]:
+    """One pass of the capture loop. Returns the new ``(elapsed, candles_elapsed)`` counters.
 
     The chain refresh is what makes capture work AT ALL: it is the only call that brings in a
     spot, and without a spot ATM never resolves, no strike is ever subscribed and not one row is
@@ -95,12 +125,18 @@ def capture_cycle(orch, *, elapsed: float, refresh_every: float, step: float) ->
             orch.refresh_broker_account()
         except Exception:  # noqa: BLE001
             log.exception("broker_account_refresh_failed")
+    candles_elapsed += step
+    if candles_elapsed >= candles_every:
+        candles_elapsed = 0.0
+        # A startup-only backfill would freeze the indicator panel at the open: the live tick
+        # producer cannot advance it (dead index-cash token), so history is re-pulled here.
+        capture_warmup(orch)
     try:
         orch.write_index_spots()  # NIFTY/SENSEX spot + prev close for the dashboard ticker
         orch.write_chain_health()  # ...and the counters that say whether that spot is real
     except Exception:  # noqa: BLE001
         log.exception("index_spot_publish_failed")
-    return elapsed
+    return elapsed, candles_elapsed
 
 
 def main() -> None:
@@ -115,6 +151,7 @@ def main() -> None:
     orch = build_capture_orchestrator()
     orch.start_session()
     attached = orch.attach_live_feeds()  # index + option-chain quotes stream into the chain manager
+    capture_warmup(orch)  # indicator candles: the dashboard panel is empty without this
     log.info("capture_started", feeds_attached=attached,
              note="NO strategy evaluation · NO orders · chain snapshots -> DB")
 
@@ -130,10 +167,12 @@ def main() -> None:
     # first option_chain call lands there is no ATM and nothing to capture.
     refresh_every = float(max(1, settings.chain_eval_seconds))
     elapsed = refresh_every
+    candles_elapsed = 0.0  # capture_warmup already seeded them just above
     try:
         while not stop["flag"]:  # pragma: no cover - long-running loop
-            elapsed = capture_cycle(
-                orch, elapsed=elapsed, refresh_every=refresh_every, step=_CYCLE_SECONDS
+            elapsed, candles_elapsed = capture_cycle(
+                orch, elapsed=elapsed, refresh_every=refresh_every, step=_CYCLE_SECONDS,
+                candles_elapsed=candles_elapsed, candles_every=_CANDLES_SECONDS,
             )
             time.sleep(_CYCLE_SECONDS)
     finally:

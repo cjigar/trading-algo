@@ -594,9 +594,9 @@ def test_capture_cycle_polls_the_broker_account_on_the_chain_cadence():
     from algo_trading.entrypoints.run_capture import capture_cycle
 
     orch = _StubOrch()
-    elapsed = capture_cycle(orch, elapsed=0.0, refresh_every=6.0, step=2.0)
+    elapsed, _ = capture_cycle(orch, elapsed=0.0, refresh_every=6.0, step=2.0)
     assert "account" not in orch.calls  # not every pass -- the endpoint rate-limits
-    elapsed = capture_cycle(orch, elapsed=elapsed, refresh_every=6.0, step=2.0)
+    elapsed, _ = capture_cycle(orch, elapsed=elapsed, refresh_every=6.0, step=2.0)
     capture_cycle(orch, elapsed=elapsed, refresh_every=6.0, step=2.0)
     assert orch.calls.count("account") == 1
 
@@ -610,7 +610,7 @@ def test_capture_cycle_survives_a_failing_account_poll():
             raise RuntimeError("too many request received")
 
     orch = _BoomAccount()
-    assert capture_cycle(orch, elapsed=10.0, refresh_every=6.0, step=2.0) == 0.0
+    assert capture_cycle(orch, elapsed=10.0, refresh_every=6.0, step=2.0)[0] == 0.0
     assert "refresh" in orch.calls and "spots" in orch.calls
 
 
@@ -620,10 +620,10 @@ def test_capture_cycle_refreshes_the_chain_on_its_cadence():
     from algo_trading.entrypoints.run_capture import capture_cycle
 
     orch = _StubOrch()
-    elapsed = capture_cycle(orch, elapsed=0.0, refresh_every=6.0, step=2.0)
+    elapsed, _ = capture_cycle(orch, elapsed=0.0, refresh_every=6.0, step=2.0)
     assert "refresh" not in orch.calls and elapsed == 2.0
-    elapsed = capture_cycle(orch, elapsed=elapsed, refresh_every=6.0, step=2.0)
-    elapsed = capture_cycle(orch, elapsed=elapsed, refresh_every=6.0, step=2.0)
+    elapsed, _ = capture_cycle(orch, elapsed=elapsed, refresh_every=6.0, step=2.0)
+    elapsed, _ = capture_cycle(orch, elapsed=elapsed, refresh_every=6.0, step=2.0)
     assert orch.calls.count("refresh") == 1 and elapsed == 0.0
     # "account" rides the same cadence as "refresh" -- see the broker-account poll test above.
     assert set(orch.calls) == {"flush", "recover", "spots", "refresh", "account"}
@@ -637,7 +637,7 @@ def test_capture_cycle_never_dies_on_a_failing_stage():
             raise RuntimeError("too many request received")
 
     orch = _Boom()
-    assert capture_cycle(orch, elapsed=10.0, refresh_every=6.0, step=2.0) == 0.0
+    assert capture_cycle(orch, elapsed=10.0, refresh_every=6.0, step=2.0)[0] == 0.0
     assert "spots" in orch.calls  # the rest of the cycle still ran
 
 
@@ -836,3 +836,86 @@ def test_session_start_clears_per_session_chain_state(engine):
     orch.start_session()
     assert orch._chain_spot == {} and orch._prev_close_published == {}
     assert orch._fut_mismatch_logged == set()
+
+
+# -- Indicators in capture mode: nifty_candles had 0 rows, so the panel showed only "—" -------
+
+
+class _IndicatorOrch(_StubOrch):
+    """Adds the indicator-candle producer that capture never used to call."""
+
+    def __init__(self):
+        super().__init__()
+        self.backfills = 0
+
+    def backfill_indicator_candles(self):
+        self.calls.append("candles")
+        self.backfills += 1
+        return 2
+
+
+def test_capture_startup_backfills_the_indicator_candles():
+    """``nifty_candles`` stayed EMPTY in capture, so every indicator rendered "—"/"na".
+
+    The live producer (:meth:`_build_indicator_candles`) only fires on an index-cash tick, and
+    that token is the dead one Task 12 found (``last_traded_price=0.0``, never updates), so it
+    can never build a candle. The REST backfill was the only working producer and it was called
+    from ``run_algo`` alone. This is a READ (``historical_data``); no order is touched.
+    """
+    from algo_trading.entrypoints.run_capture import capture_warmup
+
+    orch = _IndicatorOrch()
+    capture_warmup(orch)
+    assert orch.backfills == 1
+
+
+def test_capture_warmup_survives_a_failing_backfill():
+    """History is a nice-to-have: a failed backfill must never stop chain capture starting."""
+    from algo_trading.entrypoints.run_capture import capture_warmup
+
+    class _Boom(_IndicatorOrch):
+        def backfill_indicator_candles(self):
+            raise RuntimeError("too many request received")
+
+    capture_warmup(_Boom())  # must not raise
+
+
+def test_capture_cycle_refreshes_the_candles_on_their_own_slower_cadence():
+    """A startup-only backfill goes stale intraday: the panel would freeze at the open.
+
+    The candles ride a cadence of their own, well slower than the chain's, because
+    ``historical_data`` is a much heavier call than one option-chain pull.
+    """
+    from algo_trading.entrypoints.run_capture import capture_cycle
+
+    orch = _IndicatorOrch()
+    candles_elapsed = 0.0
+    for _ in range(3):  # 6s of loop: the chain cadence fires, the candle cadence must not
+        _, candles_elapsed = capture_cycle(
+            orch, elapsed=0.0, refresh_every=6.0, step=2.0,
+            candles_elapsed=candles_elapsed, candles_every=10.0,
+        )
+    assert orch.backfills == 0
+    for _ in range(2):
+        _, candles_elapsed = capture_cycle(
+            orch, elapsed=0.0, refresh_every=6.0, step=2.0,
+            candles_elapsed=candles_elapsed, candles_every=10.0,
+        )
+    assert orch.backfills == 1
+    assert candles_elapsed == 0.0
+
+
+def test_capture_cycle_survives_a_failing_candle_refresh():
+    from algo_trading.entrypoints.run_capture import capture_cycle
+
+    class _Boom(_IndicatorOrch):
+        def backfill_indicator_candles(self):
+            raise RuntimeError("no data")
+
+    orch = _Boom()
+    elapsed, candles_elapsed = capture_cycle(
+        orch, elapsed=10.0, refresh_every=6.0, step=2.0,
+        candles_elapsed=10.0, candles_every=10.0,
+    )
+    assert (elapsed, candles_elapsed) == (0.0, 0.0)
+    assert "spots" in orch.calls  # the rest of the cycle still ran
