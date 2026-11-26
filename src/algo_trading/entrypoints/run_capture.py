@@ -43,9 +43,15 @@ def build_capture_orchestrator() -> Orchestrator:
     neo = SessionManager(settings, secrets).login()
     scrip = load_scrip_master(settings, neo_client=neo)
 
-    # PaperBroker => no order can ever reach the live API, even if code tried to.
+    # PaperBroker => no order can ever reach the live API, even if code tried to. The account
+    # client is a SEPARATE, read-only seam: refresh_broker_account polls positions/orders/trades
+    # through it so the dashboard sees the operator's hand-placed legs and their live M2M, while
+    # every order path still terminates in the paper broker above.
+    from algo_trading.broker.kotak_client import KotakClient  # local import: SDK only here
+
     return Orchestrator(
-        settings, scrip_master=scrip, broker=PaperBroker(), neo_client=neo, secrets=secrets
+        settings, scrip_master=scrip, broker=PaperBroker(), neo_client=neo, secrets=secrets,
+        account_client=KotakClient(settings, neo_client=neo),
     )
 
 
@@ -81,6 +87,14 @@ def capture_cycle(orch, *, elapsed: float, refresh_every: float, step: float) ->
             orch.refresh_chain_snapshots()
         except Exception:  # noqa: BLE001
             log.exception("chain_refresh_failed")
+        try:
+            # Read-only: positions/orders/trades for the dashboard's broker panels and live M2M.
+            # Without it capture is blind to HAND-PLACED legs -- the account tables stay empty
+            # and the P&L panel shows nothing. Shares the chain cadence: these endpoints
+            # rate-limit hard, so it must not run on every pass.
+            orch.refresh_broker_account()
+        except Exception:  # noqa: BLE001
+            log.exception("broker_account_refresh_failed")
     try:
         orch.write_index_spots()  # NIFTY/SENSEX spot + prev close for the dashboard ticker
         orch.write_chain_health()  # ...and the counters that say whether that spot is real

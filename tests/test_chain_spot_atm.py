@@ -583,6 +583,36 @@ class _StubOrch:
     def refresh_chain_snapshots(self):
         self.calls.append("refresh")
 
+    def refresh_broker_account(self):
+        self.calls.append("account")
+
+
+def test_capture_cycle_polls_the_broker_account_on_the_chain_cadence():
+    """Capture is blind to hand-placed legs unless it polls the account: no broker positions
+    reach the DB, so the dashboard's live M2M P&L panel stays empty. Shares the chain cadence
+    because these endpoints rate-limit hard."""
+    from algo_trading.entrypoints.run_capture import capture_cycle
+
+    orch = _StubOrch()
+    elapsed = capture_cycle(orch, elapsed=0.0, refresh_every=6.0, step=2.0)
+    assert "account" not in orch.calls  # not every pass -- the endpoint rate-limits
+    elapsed = capture_cycle(orch, elapsed=elapsed, refresh_every=6.0, step=2.0)
+    capture_cycle(orch, elapsed=elapsed, refresh_every=6.0, step=2.0)
+    assert orch.calls.count("account") == 1
+
+
+def test_capture_cycle_survives_a_failing_account_poll():
+    """A broker/account outage must not stop chain capture, which is the point of the process."""
+    from algo_trading.entrypoints.run_capture import capture_cycle
+
+    class _BoomAccount(_StubOrch):
+        def refresh_broker_account(self):
+            raise RuntimeError("too many request received")
+
+    orch = _BoomAccount()
+    assert capture_cycle(orch, elapsed=10.0, refresh_every=6.0, step=2.0) == 0.0
+    assert "refresh" in orch.calls and "spots" in orch.calls
+
 
 def test_capture_cycle_refreshes_the_chain_on_its_cadence():
     """Without this the capture entrypoint never calls option_chain at all -- and so never has
@@ -595,7 +625,8 @@ def test_capture_cycle_refreshes_the_chain_on_its_cadence():
     elapsed = capture_cycle(orch, elapsed=elapsed, refresh_every=6.0, step=2.0)
     elapsed = capture_cycle(orch, elapsed=elapsed, refresh_every=6.0, step=2.0)
     assert orch.calls.count("refresh") == 1 and elapsed == 0.0
-    assert set(orch.calls) == {"flush", "recover", "spots", "refresh"}
+    # "account" rides the same cadence as "refresh" -- see the broker-account poll test above.
+    assert set(orch.calls) == {"flush", "recover", "spots", "refresh", "account"}
 
 
 def test_capture_cycle_never_dies_on_a_failing_stage():

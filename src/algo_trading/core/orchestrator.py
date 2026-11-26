@@ -189,10 +189,16 @@ class Orchestrator:
         secrets: KotakSecrets | None = None,
         repo: Repository | None = None,
         neo_client: Any = None,
+        account_client: BrokerClient | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._secrets = secrets
         self._neo_client = neo_client  # authenticated Kotak client (live mode)
+        # READ-ONLY account source, separate from the order path. Capture wires a PaperBroker so
+        # no order can reach the live API; that also made it blind to hand-placed legs, so the
+        # dashboard showed no broker positions and no live M2M. This restores the three account
+        # READS without restoring the ability to write. None => read off ``_broker`` as before.
+        self._account_client = account_client
         self.index_backfill_unavailable = False  # set when the broker rejects the index symbol
         self._coordinator: Any = None  # LiveFeedCoordinator, set by attach_live_feeds()
         self._last_feed_recovery: float | None = None  # monotonic ts of the last stale-feed reconnect
@@ -683,10 +689,13 @@ class Orchestrator:
         from algo_trading.broker.report_normalize import normalize_order_row
 
         summary = {"positions": 0, "orders": 0, "trades": 0, "marked": 0}
+        # The account READS come from the read-only client when one is wired (capture mode),
+        # otherwise from the order broker itself (run_algo), which is the historical behaviour.
+        reader = self._account_client or self._broker
 
         positions: list[dict] = []
         try:
-            positions = self._broker.positions()
+            positions = reader.positions()
             summary["positions"] = self._repo.replace_broker_positions(positions)
         except Exception:  # noqa: BLE001 - a broker/persist failure must not stall the poller
             log.exception("broker_positions_refresh_failed")
@@ -700,7 +709,7 @@ class Orchestrator:
         # below must keep its entry blocks armed in that case rather than read absence into it.
         report: list[dict] | None = None
         try:
-            report = self._broker.order_report()
+            report = reader.order_report()
             for raw in report if isinstance(report, list) else []:
                 fields = normalize_order_row(raw) if isinstance(raw, dict) else None
                 if fields is not None:
@@ -719,7 +728,7 @@ class Orchestrator:
                           pending=sorted(self._risk.unknown_submits))
 
         try:
-            trades = self._broker.trade_report()
+            trades = reader.trade_report()
             summary["trades"] = self._repo.replace_broker_trades(trades)
         except Exception:  # noqa: BLE001
             log.exception("broker_trades_refresh_failed")
