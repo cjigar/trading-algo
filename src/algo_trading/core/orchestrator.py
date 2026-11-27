@@ -1959,13 +1959,25 @@ class Orchestrator:
         tracker is folded in as belt-and-braces for anything the broker did not report.
         """
         targets: dict[str, tuple[Instrument, int]] = {}  # trading_symbol -> (instrument, signed net)
+        flat: set[str] = set()  # broker says square: NOT "the broker did not report it"
         for raw in self._fetch_broker_positions():
             row = normalize_position_row(raw)
-            if row is None or row["net_qty"] == 0:
+            if row is None:
+                continue
+            if row["net_qty"] == 0:
+                # A net-zero row is the broker ANSWERING "flat" -- the one case the tracker fold
+                # below must not override. Read as silence, it re-opened a leg the operator had
+                # already closed by hand, in the opposite direction.
+                flat.add(row["trading_symbol"])
                 continue
             targets[row["trading_symbol"]] = (self._instrument_from_position(row), row["net_qty"])
         for position in self._positions.open_positions():
             sym = position.instrument.trading_symbol
+            if sym in flat:
+                log.warning("square_off_skipped_broker_flat", trading_symbol=sym,
+                            detail="broker reports this symbol square; the tracker is stale")
+                self._exits.unregister(sym)
+                continue
             if sym not in targets:
                 signed = position.quantity if position.side is Side.BUY else -position.quantity
                 targets[sym] = (position.instrument, signed)

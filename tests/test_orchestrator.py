@@ -436,3 +436,39 @@ def test_vwap_block_is_released_by_a_broker_reconcile(engine):
 
     orch._handle_signal(_vwap_signal())
     assert len(broker.attempts) == 2
+
+
+@freeze_time("2025-01-27")
+def test_a_broker_confirmed_flat_is_not_reopened_from_the_stale_tracker(engine, monkeypatch):
+    """A position closed by hand at the broker must not be re-entered by the square-off.
+
+    Live, 2026-11-27: the operator closed a leg manually, and the broker then reported it with
+    ``net_qty == 0``. ``square_off_all`` skipped that row, so the symbol never entered
+    ``targets`` -- and the "belt-and-braces" tracker fold, which only fires for a symbol the
+    broker "did not report", added it straight back. The scheduled 15:15 flatten would have
+    placed a fresh order and OPENED the opposite position on an account the operator had
+    already squared.
+    """
+    orch, sm = _build(engine)
+    orch.start_session()
+    resolver = WeeklyOptionResolver(sm)
+    ce = resolver.resolve(Underlying.NIFTY, Decimal("23200"), OptionType.CE, today=datetime(2025, 1, 27).date())
+
+    base = datetime(2025, 1, 15, 9, 30, tzinfo=IST).astimezone(ZoneInfo("UTC"))
+    orch.publish_tick(_option_tick(ce.instrument_token, "100", base))
+    for i, p in enumerate(["23000", "23000", "23000", "23200", "23200"]):
+        orch.publish_tick(_index_tick(p, base + timedelta(minutes=5 * i)))
+    assert orch.positions.open_position_count() == 1
+
+    # The broker's own answer: this symbol is flat. The tracker has NOT been told.
+    monkeypatch.setattr(
+        orch,
+        "_fetch_broker_positions",
+        lambda: [{"trdSym": ce.trading_symbol, "flBuyQty": "65", "flSellQty": "65",
+                  "tok": ce.instrument_token, "exSeg": "nse_fo"}],
+    )
+    placed_before = len(orch.repo.trades_for_day())
+
+    orch.square_off_all("squareoff")
+
+    assert len(orch.repo.trades_for_day()) == placed_before, "placed an order against a flat book"
