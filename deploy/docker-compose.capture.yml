@@ -1,0 +1,8 @@
+# Read-only option-chain capture. Replaces run_algo with run_capture, which authenticates to
+# Kotak but wires a PaperBroker and never evaluates the strategy, places an order, or registers
+# a square-off job. Overlay LAST:
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml \
+#                  -f deploy/docker-compose.capture.yml up -d
+services:
+  algo:
+    command: ["python", "-m", "algo_trading.entrypoints.run_capture"]
