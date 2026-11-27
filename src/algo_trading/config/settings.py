@@ -196,6 +196,10 @@ class Settings(BaseSettings):
     # Exchange freeze quantity: orders larger than this are split into multiple legs.
     # PLACEHOLDER — confirm the current per-underlying freeze qty with the exchange/operator.
     freeze_quantity: int = 1800
+    # Exchange price grid. A limit price that is not a multiple of this is REJECTED outright
+    # ("16283 : Order price is not a multiple of tick size"), which left an unmanaged position
+    # on 2026-11-27. 0.05 for NSE/BSE index options.
+    tick_size: Decimal = Decimal("0.05")
 
     @model_validator(mode="after")
     def _capture_window_covers_the_oi_band(self) -> Settings:

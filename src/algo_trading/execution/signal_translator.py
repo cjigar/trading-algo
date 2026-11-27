@@ -8,7 +8,7 @@ limit is used; otherwise the entry falls back to a market order.
 from __future__ import annotations
 
 import uuid
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
 from algo_trading.config.settings import Settings
 from algo_trading.domain.enums import OrderType, Side, Validity
@@ -17,6 +17,18 @@ from algo_trading.instruments.option_resolver import WeeklyOptionResolver
 from algo_trading.observability.logging import get_logger
 
 log = get_logger("execution.translator")
+
+
+def _snap_to_tick(price: Decimal, tick: Decimal, *, up: bool) -> Decimal:
+    """``price`` moved to the nearest multiple of ``tick``, upward when ``up``.
+
+    The direction is the point: a buy rounds UP and a sell rounds DOWN, so snapping can never
+    push a crossing order back to the passive side of the market it was meant to cross.
+    """
+    if tick <= 0:
+        return price
+    steps = (price / tick).to_integral_value(rounding=ROUND_CEILING if up else ROUND_FLOOR)
+    return (steps * tick).quantize(Decimal("0.01"))
 
 
 def new_client_tag(prefix: str = "alg") -> str:
@@ -70,8 +82,14 @@ class SignalTranslator:
     ) -> OrderRequest:
         if ltp is not None and ltp > 0:
             # marketable limit: pay up a touch to cross the spread on entry/exit
-            slippage = (ltp * Decimal("0.01")).quantize(Decimal("0.05"))
-            price = ltp + slippage if side is Side.BUY else max(ltp - slippage, Decimal("0.05"))
+            slippage = ltp * Decimal("0.01")
+            raw = ltp + slippage if side is Side.BUY else ltp - slippage
+            # Snap to the exchange grid AWAY from the market, so the order stays both legal and
+            # marketable. Without this the price was off-grid for most LTPs and the exchange
+            # rejected it outright: quantize(Decimal("0.05")) only sets two decimal places, it
+            # does not round to a multiple of 0.05.
+            tick = self._settings.tick_size
+            price = max(_snap_to_tick(raw, tick, up=side is Side.BUY), tick)
             order_type = OrderType.LIMIT
         else:
             price = Decimal(0)
