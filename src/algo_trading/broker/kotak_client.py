@@ -257,6 +257,25 @@ class KotakClient:
     def trade_report(self) -> list[dict]:
         return self._report_rows(self._call("trade_report"), endpoint="trade_report")
 
+    # Kotak's empty-book marker. Narrow by construction: BOTH the code and a no-data verdict
+    # must be present, and no rows may be carried. A 5203 with rows contradicts itself, and the
+    # phrase alone (or the code alone) is an ordinary error -- an expired session must NEVER be
+    # read as "the account holds no orders", which is the failure this guard exists for.
+    _NO_DATA_CODE = 5203
+
+    @staticmethod
+    def _is_no_data_marker(resp: Any) -> bool:
+        if not isinstance(resp, dict) or resp.get("data") is not None:
+            return False
+        try:
+            code = int(str(resp.get("stCode", "")).strip())
+        except ValueError:
+            return False
+        if code != KotakClient._NO_DATA_CODE:
+            return False
+        verdict = f"{resp.get('errMsg', '')} {resp.get('desc', '')}".lower()
+        return "no data" in verdict or "data not found" in verdict
+
     @staticmethod
     def _report_rows(resp: Any, *, endpoint: str) -> list[dict]:
         """The rows of an order/trade report, or a BrokerError when the response is unreadable.
@@ -281,6 +300,12 @@ class KotakClient:
             resp.get("data"), list
         ):
             rows = resp["data"]
+        elif KotakClient._is_no_data_marker(resp):
+            # Kotak answers an EMPTY book with an error-shaped envelope rather than Ok/[]:
+            #   {'stCode': 5203, 'errMsg': 'No Data', 'desc': 'data not found', 'stat': 'Not_Ok'}
+            # That is an answer, not a failure. Refusing it cost a traceback per poll cycle and
+            # left reconciliation blind on every day the account had not traded yet.
+            rows = []
         else:
             # Includes {"stat": "Not_Ok", "data": []}: an ERROR envelope that happens to carry an
             # empty list. Checking the shape alone read that as "the broker holds no orders".

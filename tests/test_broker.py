@@ -724,3 +724,52 @@ def test_trade_report_applies_the_same_envelope_guard():
     bad._call.retry.sleep = lambda _s: None  # type: ignore[attr-defined]
     with pytest.raises(BrokerError):
         bad.trade_report()
+
+
+# -- Kotak's "No Data" marker: an EMPTY book, not an unreadable response -----------------
+#
+# The live account answers an empty order/trade book with an error-shaped envelope:
+#   {'stCode': 5203, 'errMsg': 'No Data', 'desc': 'data not found', 'stat': 'Not_Ok'}
+# Read as "unreadable" it cost a traceback per poll cycle and left broker reconciliation
+# permanently blind. Read as absence it is authoritative, like an Ok envelope with no rows.
+
+
+_NO_DATA = {"stCode": 5203, "errMsg": "No Data", "desc": "data not found", "stat": "Not_Ok"}
+
+
+def test_order_report_reads_the_no_data_marker_as_an_empty_book():
+    assert _report_client(dict(_NO_DATA)).order_report() == []
+
+
+def test_trade_report_reads_the_no_data_marker_as_an_empty_book():
+    class _TradeNeo:
+        def __init__(self, resp):
+            self.resp = resp
+
+        def trade_report(self):
+            return self.resp
+
+    from algo_trading.broker.kotak_client import KotakClient as _KC
+
+    assert _KC(get_settings(), neo_client=_TradeNeo(dict(_NO_DATA))).trade_report() == []
+
+
+@pytest.mark.parametrize(
+    "resp",
+    [
+        # 5203 is not a licence to read absence into any error: the marker must carry a
+        # no-data verdict AND no payload. A row present means the response contradicts itself.
+        {"stCode": 5203, "errMsg": "No Data", "stat": "Not_Ok", "data": [{"nOrdNo": "1"}]},
+        # The phrase without the code, or the code without the phrase, is just an error.
+        {"stCode": 500, "errMsg": "No Data", "stat": "Not_Ok"},
+        {"stCode": 5203, "errMsg": "Session expired", "stat": "Not_Ok"},
+        {"stCode": 5203, "stat": "Not_Ok"},
+        # An expired session is the failure this guard exists for: it must never read empty.
+        {"stCode": 100022, "errMsg": "invalid session token", "stat": "error in neo-login-check"},
+    ],
+)
+def test_only_the_no_data_marker_is_read_as_empty(resp):
+    from algo_trading.broker.base import BrokerError
+
+    with pytest.raises(BrokerError):
+        _report_client(resp).order_report()
