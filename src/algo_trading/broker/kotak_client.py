@@ -514,8 +514,10 @@ class KotakClient:
             "transaction_type": request.side.value,
             "amo": "NO",
             "disclosed_quantity": "0",
-            "market_protection": "0",
-            "pf": "N",
+            # NO "market_protection"/"pf" here: kotakneoapi 3.0.13's place_order() takes neither,
+            # and an unexpected keyword is a TypeError inside _call -- every live entry failed
+            # before a request was sent. test_place_params_bind_to_the_real_sdk_signature binds
+            # these params to the installed SDK, because every fake broker takes **kwargs.
             "tag": request.client_tag,  # idempotency tag echoed back on the order feed
         }
 

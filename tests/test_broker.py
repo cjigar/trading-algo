@@ -788,3 +788,33 @@ def test_positions_reads_the_no_data_marker_as_a_flat_account():
     from algo_trading.broker.kotak_client import KotakClient as _KC
 
     assert _KC(get_settings(), neo_client=_PosNeo(dict(_NO_DATA))).positions() == []
+
+
+# -- The params must fit the REAL SDK signature ------------------------------------------
+#
+# Every fake in this file accepts **kwargs, so a param the SDK does not take passed every
+# test and failed only in production: `market_protection` and `pf` raised TypeError inside
+# _call on EVERY live entry (8 signals lost in 25 minutes on 2026-11-27) before the request
+# was ever sent. This binds the params to the installed SDK instead of to a fake.
+
+
+def test_place_params_bind_to_the_real_sdk_signature():
+    import inspect
+
+    from algo_trading.domain.models import OrderRequest
+
+    from .conftest import make_order_request
+
+    neo = pytest.importorskip("neo_api_client")
+    sig = inspect.signature(neo.NeoAPI.place_order)
+
+    request = make_order_request()
+    assert isinstance(request, OrderRequest)
+    params = KotakClient(get_settings())._to_place_params(request)
+
+    accepted = {name for name in sig.parameters if name != "self"}
+    unexpected = set(params) - accepted
+    assert not unexpected, f"SDK place_order() does not accept: {sorted(unexpected)}"
+
+    # Binding proves the call would be made, not merely that no key is spurious.
+    sig.bind(None, **params)
