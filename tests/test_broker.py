@@ -773,3 +773,18 @@ def test_only_the_no_data_marker_is_read_as_empty(resp):
 
     with pytest.raises(BrokerError):
         _report_client(resp).order_report()
+
+
+def test_positions_reads_the_no_data_marker_as_a_flat_account():
+    # _as_list maps an error dict to [error_dict], so the marker was recorded as ONE phantom
+    # position: replace_broker_positions stored it and _mark_open_positions marked against it.
+    class _PosNeo:
+        def __init__(self, resp):
+            self.resp = resp
+
+        def positions(self):
+            return self.resp
+
+    from algo_trading.broker.kotak_client import KotakClient as _KC
+
+    assert _KC(get_settings(), neo_client=_PosNeo(dict(_NO_DATA))).positions() == []

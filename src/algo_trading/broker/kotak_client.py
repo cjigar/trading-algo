@@ -245,7 +245,13 @@ class KotakClient:
     # -- Reads -------------------------------------------------------------------------
 
     def positions(self) -> list[dict]:
-        return self._as_list(self._call("positions"))
+        resp = self._call("positions")
+        # The empty-book marker must not reach _as_list, which maps an error dict to
+        # [error_dict] -- one phantom position, stored by replace_broker_positions and marked
+        # against by _mark_open_positions. A flat account is flat.
+        if self._is_no_data_marker(resp):
+            return []
+        return self._as_list(resp)
 
     def limits(self) -> dict:
         resp = self._call("limits")
